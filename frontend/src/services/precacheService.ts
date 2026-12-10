@@ -210,7 +210,7 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
       try {
         const { data: latestResps } = await supabase
           .from('respostas_auditoria')
-          .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, updated_at')
+          .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, evidencia_uploaded_at, updated_at')
           .order('updated_at', { ascending: false })
           .limit(1000);
 
@@ -228,6 +228,8 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
                 nao_se_aplica: lr.nao_se_aplica,
                 observacoes: lr.observacoes,
                 evidencia_url: lr.evidencia_url,
+                evidencia_uploaded_at: (lr as any).evidencia_uploaded_at || null,
+                data_envio: (lr as any).evidencia_uploaded_at || null,
                 updated_at: lr.updated_at
               });
             }
@@ -398,7 +400,7 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
     try {
       const { data: respData, error: rErr } = await supabase
         .from('respostas_auditoria')
-        .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, updated_at');
+        .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, evidencia_uploaded_at, updated_at');
 
       if (!rErr && respData) {
         respostasCount = respData.length;
@@ -440,8 +442,8 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
             evidencia_url: finalEvUrl,
             numero_criterio: getCanonicalRtrsQuestion(canonPergId)?.numero_criterio,
             updated_at: r.updated_at,
-            evidencia_uploaded_at: localItem?.evidencia_uploaded_at || null,
-            data_envio: localItem?.data_envio || null
+            evidencia_uploaded_at: finalEvUrl ? ((r as any).evidencia_uploaded_at || localItem?.evidencia_uploaded_at || r.updated_at || null) : null,
+            data_envio: finalEvUrl ? ((r as any).evidencia_uploaded_at || localItem?.data_envio || r.updated_at || null) : null
           };
         });
 

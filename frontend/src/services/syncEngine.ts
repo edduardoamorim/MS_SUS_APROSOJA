@@ -1193,7 +1193,8 @@ class SyncEngine {
             cacheUpdates.push({
               ...basePayload,
               evidencia_url: rawUrl ?? existingCached?.evidencia_url ?? null,
-              data_envio: nowIso
+              evidencia_uploaded_at: (rawUrl ?? existingCached?.evidencia_url) ? (existingCached?.evidencia_uploaded_at || existingCached?.data_envio || nowIso) : null,
+              data_envio: (rawUrl ?? existingCached?.evidencia_url) ? (existingCached?.data_envio || existingCached?.evidencia_uploaded_at || nowIso) : null
             });
           }
 
@@ -1656,17 +1657,26 @@ class SyncEngine {
             } catch {}
           }
 
+          const existingCachedForUpload = await db.cached_respostas.get([targetAuditoriaId, canonicalPerguntaId]).catch(() => undefined);
+          const finalResolvedUrl = effectiveExplicitDelete ? null : (payload.evidencia_url || freshCachedEvidenciaUrl || null);
+          const hadUrlBefore = Boolean(existingCachedForUpload?.evidencia_url && existingCachedForUpload.evidencia_url === finalResolvedUrl);
+          const preservedUploadedAt = finalResolvedUrl
+            ? (hadUrlBefore
+                ? (existingCachedForUpload?.evidencia_uploaded_at || existingCachedForUpload?.data_envio || nowIso)
+                : nowIso)
+            : null;
+
           await db.cached_respostas.put({
             auditoria_id: targetAuditoriaId,
             pergunta_id: canonicalPerguntaId,
             conforme: currentConforme ?? false,
             nao_se_aplica: currentNaoSeAplica ?? false,
             observacoes: currentObservacoes || '',
-            evidencia_url: effectiveExplicitDelete ? null : (payload.evidencia_url || freshCachedEvidenciaUrl || null),
+            evidencia_url: finalResolvedUrl,
             numero_criterio: item.numero_criterio,
             updated_at: nowIso,
-            evidencia_uploaded_at: (!effectiveExplicitDelete && (payload.evidencia_url || freshCachedEvidenciaUrl)) ? nowIso : null,
-            data_envio: (!effectiveExplicitDelete && (payload.evidencia_url || freshCachedEvidenciaUrl)) ? nowIso : null
+            evidencia_uploaded_at: preservedUploadedAt,
+            data_envio: preservedUploadedAt
           });
           console.log('[SYNC ENGINE] Passo C Concluído: Cache local atualizado com URL definitiva.');
 

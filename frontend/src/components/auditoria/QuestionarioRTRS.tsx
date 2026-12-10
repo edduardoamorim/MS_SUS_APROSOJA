@@ -278,86 +278,36 @@ export default function QuestionarioRTRS({
 
   const TOMBSTONE_TTL_MS = 2 * 60 * 1000;
 
-  const getCacheKey = () => {
-    if (
-      currentAuditoriaId &&
-      !currentAuditoriaId.startsWith('mock-') &&
-      !currentAuditoriaId.startsWith('assigned-pend-') &&
-      !currentAuditoriaId.startsWith('temp-')
-    ) {
-      return `rtrs_draft_${currentAuditoriaId}`;
-    }
-    const cleanName = (propriedadeNome || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
-    return `rtrs_draft_${cleanName}`;
-  };
-
-  const getDeletedCacheKey = () => `ms_deleted_ev_${getCacheKey()}`;
-
-  const loadDeletedTombstones = (): Record<string, number> => {
-    try {
-      const raw = localStorage.getItem(getDeletedCacheKey());
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          const now = Date.now();
-          const active: Record<string, number> = {};
-          let hadExpired = false;
-          Object.entries(parsed).forEach(([k, ts]) => {
-            const numTs = Number(ts);
-            if (!Number.isNaN(numTs) && now - numTs <= TOMBSTONE_TTL_MS) {
-              active[k] = numTs;
-            } else {
-              hadExpired = true;
-            }
-          });
-          if (hadExpired) {
-            if (Object.keys(active).length > 0) {
-              localStorage.setItem(getDeletedCacheKey(), JSON.stringify(active));
-            } else {
-              localStorage.removeItem(getDeletedCacheKey());
-            }
-          }
-          deletedEvidencesRef.current = active;
-          return active;
-        }
+  const pruneExpiredTombstones = (): Record<string, number> => {
+    const now = Date.now();
+    const active: Record<string, number> = {};
+    Object.entries(deletedEvidencesRef.current).forEach(([k, ts]) => {
+      if (!Number.isNaN(ts) && now - ts <= TOMBSTONE_TTL_MS) {
+        active[k] = ts;
       }
-    } catch {}
-    return deletedEvidencesRef.current;
+    });
+    deletedEvidencesRef.current = active;
+    return active;
   };
 
   const markEvidenceDeleted = (pId: string) => {
     const canon = normalizePerguntaId(pId);
-    const nowMs = Date.now();
-    const next = { ...loadDeletedTombstones(), [canon]: nowMs };
-    deletedEvidencesRef.current = next;
-    try {
-      localStorage.setItem(getDeletedCacheKey(), JSON.stringify(next));
-    } catch {}
+    const current = pruneExpiredTombstones();
+    deletedEvidencesRef.current = { ...current, [canon]: Date.now() };
   };
 
   const clearEvidenceDeleted = (pId: string) => {
     const canon = normalizePerguntaId(pId);
-    const current = loadDeletedTombstones();
-    if (canon in current) {
-      const next = { ...current };
+    if (canon in deletedEvidencesRef.current) {
+      const next = { ...deletedEvidencesRef.current };
       delete next[canon];
       deletedEvidencesRef.current = next;
-      try {
-        if (Object.keys(next).length > 0) {
-          localStorage.setItem(getDeletedCacheKey(), JSON.stringify(next));
-        } else {
-          localStorage.removeItem(getDeletedCacheKey());
-        }
-      } catch {}
     }
   };
 
   const isEvidenceTombstoned = (pId: string, serverUpdatedAt?: string | null): boolean => {
     const canon = normalizePerguntaId(pId);
-    const map = Object.keys(deletedEvidencesRef.current).length > 0
-      ? deletedEvidencesRef.current
-      : loadDeletedTombstones();
-    const delAt = map[canon];
+    const delAt = deletedEvidencesRef.current[canon];
     if (!delAt) return false;
     if (Date.now() - delAt > TOMBSTONE_TTL_MS) {
       clearEvidenceDeleted(canon);
@@ -370,34 +320,10 @@ export default function QuestionarioRTRS({
   };
 
   useEffect(() => {
-    try {
-      const localDraft = localStorage.getItem(getCacheKey());
-      if (localDraft) {
-        const parsed = JSON.parse(localDraft);
-        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-          // Sanitiza qualquer URL fantasma, quebrada ou blob expirado de sessões anteriores
-          Object.keys(parsed).forEach(k => {
-            if (parsed[k]?.evidenciaUrl) {
-              const urlStr = String(parsed[k].evidenciaUrl);
-              if (urlStr.includes('supabase.local') || urlStr.includes('1787833477963') || urlStr.startsWith('blob:')) {
-                // URLs blob: de sessões anteriores são revogadas ao dar reload (F5);
-                // limpamos para que a nova URL criada a partir do IndexedDB (sync_journal) prevaleça
-                parsed[k].evidenciaUrl = null;
-              }
-            }
-          });
-          setRespostas(parsed);
-          respostasRef.current = parsed;
-        }
-      }
-    } catch (e) {
-      console.warn('Erro ao carregar rascunho local:', e);
-    }
-
     async function fetchExistingRespostas() {
       fetchExistingRespostasRef.current = fetchExistingRespostas;
       const fetchStartedAt = Date.now();
-      loadDeletedTombstones();
+      pruneExpiredTombstones();
       setSyncingDb(true);
       try {
         let targetAuditId = currentAuditoriaId;
@@ -578,11 +504,7 @@ export default function QuestionarioRTRS({
                 }
               });
 
-              // Salva o resultado sincronizado atualizado no localStorage para curar o rascunho antigo
-              try {
-                localStorage.setItem(getCacheKey(), JSON.stringify(merged));
-              } catch (e) {}
-
+              respostasRef.current = merged;
               return merged;
             });
             setSyncingDb(false);
@@ -678,6 +600,7 @@ export default function QuestionarioRTRS({
                 nao_se_aplica,
                 observacoes,
                 evidencia_url,
+                evidencia_uploaded_at,
                 updated_at,
                 perguntas_rtrs (
                   id,
@@ -699,6 +622,7 @@ export default function QuestionarioRTRS({
                     nao_se_aplica,
                     observacoes,
                     evidencia_url,
+                    evidencia_uploaded_at,
                     updated_at,
                     auditoria_id,
                     perguntas_rtrs (
@@ -820,7 +744,7 @@ export default function QuestionarioRTRS({
                 }
 
                 const localExisting = localCachedMap.get(canonR);
-                const localEvUploadedAt = evUrl ? ((r as any).evidencia_uploaded_at || localExisting?.evidencia_uploaded_at || null) : null;
+                const localEvUploadedAt = evUrl ? ((r as any).evidencia_uploaded_at || localExisting?.evidencia_uploaded_at || r.updated_at || null) : null;
                 const localDataEnvio = evUrl ? ((r as any).data_envio || localExisting?.data_envio || localEvUploadedAt || null) : null;
 
                 loadedRespostas[canonR] = {
@@ -922,11 +846,7 @@ export default function QuestionarioRTRS({
                   }
                 });
 
-                // Salva o resultado sincronizado atualizado no localStorage para curar o rascunho antigo do PC!
-                try {
-                  localStorage.setItem(getCacheKey(), JSON.stringify(merged));
-                } catch (e) {}
-
+                respostasRef.current = merged;
                 return merged;
               });
 
@@ -973,23 +893,10 @@ export default function QuestionarioRTRS({
 
       if (needsCleanup) {
         setRespostas(sanitized);
-        try {
-          localStorage.setItem(getCacheKey(), JSON.stringify(sanitized));
-        } catch (e) {}
+        respostasRef.current = sanitized;
       }
     }
   }, [perguntas]);
-
-  // Auto-sync de respostas para LocalStorage a cada alteração
-  useEffect(() => {
-    if (Object.keys(respostas).length > 0) {
-      try {
-        localStorage.setItem(getCacheKey(), JSON.stringify(respostas));
-      } catch (e) {
-        console.warn('Erro ao salvar rascunho local:', e);
-      }
-    }
-  }, [respostas, propriedadeNome]);
 
   const touchAuditoriaTimestamp = async (
     activeAuditId?: string | null,
@@ -1135,14 +1042,13 @@ export default function QuestionarioRTRS({
     aliasKeysToClean.forEach(k => { delete nextRefMap[k]; });
     respostasRef.current = nextRefMap;
 
-    // 1. Atualização instantânea da UI e LocalStorage
+    // 1. Atualização instantânea da UI (Single Source of Truth em Dexie + React)
     setRespostas(prev => {
       const next = { ...prev, [canonicalId]: nextStateForId };
       if (!isRemovingEvidence && canonicalId !== perguntaId) {
         next[perguntaId] = nextStateForId;
       }
       aliasKeysToClean.forEach(k => { delete next[k]; });
-      try { localStorage.setItem(getCacheKey(), JSON.stringify(next)); } catch (e) {}
       return next;
     });
 
@@ -1329,8 +1235,10 @@ export default function QuestionarioRTRS({
             console.warn('[QuestionarioRTRS] Erro no fast-path online de resposta:', fastErr);
           }
 
-          // Se falhou por oscilação de rede ou se há outros itens pendentes, o syncNow assume em background
-          syncEngine.syncNow(true);
+          // Se o fast-path direto falhou por oscilação, o syncNow assume em background
+          if (!directSuccess) {
+            syncEngine.syncNow(true);
+          }
         }
     }
   };
@@ -1542,7 +1450,7 @@ export default function QuestionarioRTRS({
         ...(canonicalId !== id ? { [id]: updatedItem } : {})
       };
 
-      // 2. Atualização instantânea da UI e LocalStorage
+      // 2. Atualização instantânea da UI
       setRespostas(prev => {
         const next = {
           ...prev,
@@ -1551,7 +1459,6 @@ export default function QuestionarioRTRS({
         if (canonicalId !== id) {
           next[id] = next[canonicalId];
         }
-        try { localStorage.setItem(getCacheKey(), JSON.stringify(next)); } catch (e) {}
         return next;
       });
 
@@ -1640,7 +1547,7 @@ export default function QuestionarioRTRS({
           if (finalRemoteUrl && !cancelledByUserDelete) {
             // Consulta o estado fresco atualizado no momento exato do upsert para eliminar condição de corrida
             const freshCached = await db.cached_respostas.get([auditIdToUse, canonicalId]);
-            const freshState = respostas[canonicalId] || respostas[id] || {};
+            const freshState = respostasRef.current[canonicalId] || respostasRef.current[id] || {};
 
             const freshConforme = freshCached?.conforme !== undefined && freshCached?.conforme !== null
               ? freshCached.conforme
@@ -1735,7 +1642,6 @@ export default function QuestionarioRTRS({
                   };
                   if (canonicalId !== id) updated[id] = updated[canonicalId];
                   respostasRef.current = updated;
-                  try { localStorage.setItem(getCacheKey(), JSON.stringify(updated)); } catch (e) {}
                   return updated;
                 });
 
@@ -1977,10 +1883,6 @@ export default function QuestionarioRTRS({
       warning('Responda ao menos um indicador para salvar o rascunho.');
       return;
     }
-
-    try {
-      localStorage.setItem(getCacheKey(), JSON.stringify(currentRespostas));
-    } catch (e) {}
 
     setSavingPartial(true);
     isSubmittingRef.current = true;

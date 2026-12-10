@@ -31,6 +31,7 @@ import {
 import ExportarPdfButton from '../../components/ui/ExportarPdfButton';
 import EvidencePreviewModal from '../../components/ui/EvidencePreviewModal';
 import DocumentsExplorer from '../../components/documentos/DocumentsExplorer';
+import { fetchUnifiedDocuments } from '../../services/documentsService';
 import AuditUnifiedInspectionModal from '../../components/auditoria/AuditUnifiedInspectionModal';
 import { PendenciaStatusBadge } from '../../components/pendencias/PendenciasManagerModal';
 import MapView from '../../components/map/MapView';
@@ -317,85 +318,11 @@ export default function DashboardProdutor() {
 
     setLoadingDocs(true);
     try {
-      const [genRes, respRes, pendsRes] = await Promise.all([
-        supabase
-          .from('documentos_propriedade')
-          .select('*')
-          .in('propriedade_id', propIds)
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('respostas_auditoria')
-          .select(`
-            id,
-            evidencia_url,
-            created_at,
-            auditorias!inner (
-              propriedade_id,
-              status
-            ),
-            perguntas_rtrs (
-              numero_criterio,
-              secao
-            )
-          `)
-          .in('auditorias.propriedade_id', propIds)
-          .not('evidencia_url', 'is', null),
-        supabase
-          .from('pendencias')
-          .select('id, propriedade_id, titulo, evidencia_url, status, created_at')
-          .in('propriedade_id', propIds)
-          .not('evidencia_url', 'is', null)
-      ]);
-
-      const mergedList: any[] = [];
-
-      if (genRes.data) {
-        genRes.data.forEach((d: any) => {
-          mergedList.push({
-            id: d.id,
-            nome: d.nome,
-            categoria: d.categoria,
-            propriedade_id: d.propriedade_id,
-            arquivo_url: d.arquivo_url,
-            origem: 'Armazenamento Geral',
-            data: d.created_at,
-            podeDeletar: true
-          });
-        });
-      }
-
-      if (respRes.data) {
-        respRes.data.forEach((r: any) => {
-          mergedList.push({
-            id: r.id,
-            nome: `${(r.perguntas_rtrs as any)?.secao || 'Geral'} - Critério ${(r.perguntas_rtrs as any)?.numero_criterio || 'N/A'}`,
-            categoria: 'Checklist RTRS',
-            propriedade_id: r.auditorias?.propriedade_id,
-            arquivo_url: r.evidencia_url,
-            origem: r.auditorias?.status === 'Autoavaliação' ? 'Autoavaliação RTRS' : 'Auditoria In Loco',
-            data: r.created_at,
-            podeDeletar: false
-          });
-        });
-      }
-
-      if (pendsRes.data) {
-        pendsRes.data
-          .filter((p: any) => !isInternalManagerAdjustment(p.titulo))
-          .forEach((p: any) => {
-            mergedList.push({
-              id: p.id,
-              nome: p.titulo,
-              categoria: 'Regularização',
-              propriedade_id: p.propriedade_id,
-              arquivo_url: p.evidencia_url,
-              origem: `Resolução de Pendência (${p.status})`,
-              data: p.created_at,
-              podeDeletar: false
-            });
-          });
-      }
-
+      const mergedList = await fetchUnifiedDocuments({
+        role: 'produtor',
+        propIds,
+        fallbackProperties: properties,
+      });
       setDocumentos(mergedList);
     } catch (err) {
       console.error('Erro ao buscar documentos:', err);

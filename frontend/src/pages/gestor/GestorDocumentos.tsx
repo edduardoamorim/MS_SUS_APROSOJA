@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../context/ToastContext';
 import DocumentsExplorer, { type DocumentExplorerItem } from '../../components/documentos/DocumentsExplorer';
+import { fetchUnifiedDocuments } from '../../services/documentsService';
 
 export default function GestorDocumentos() {
   const { success, error } = useToast();
@@ -23,123 +24,10 @@ export default function GestorDocumentos() {
 
       if (propsData) setPropriedades(propsData);
 
-      let genDocs: any[] | null = null;
-      try {
-        const { data } = await supabase
-          .from('documentos_propriedade')
-          .select(`
-            id,
-            nome,
-            categoria,
-            propriedade_id,
-            arquivo_url,
-            created_at,
-            propriedades (
-              nome_fazenda,
-              nome_produtor
-            )
-          `)
-          .order('created_at', { ascending: false });
-        genDocs = data;
-      } catch (e) {
-        console.warn('Tabela documentos_propriedade inacessível:', e);
-      }
-
-      const { data: respData } = await supabase
-        .from('respostas_auditoria')
-        .select(`
-          id,
-          evidencia_url,
-          created_at,
-          updated_at,
-          auditorias (
-            propriedade_id,
-            status,
-            propriedades (
-              nome_fazenda,
-              nome_produtor
-            )
-          ),
-          perguntas_rtrs (
-            numero_criterio,
-            secao,
-            enunciado
-          )
-        `)
-        .not('evidencia_url', 'is', null)
-        .order('created_at', { ascending: false });
-
-      const { data: pendsData } = await supabase
-        .from('pendencias')
-        .select(`
-          id,
-          propriedade_id,
-          titulo,
-          evidencia_url,
-          status,
-          created_at,
-          propriedades (
-            nome_fazenda,
-            nome_produtor
-          )
-        `)
-        .not('evidencia_url', 'is', null)
-        .order('created_at', { ascending: false });
-
-      const list: DocumentExplorerItem[] = [];
-
-      if (genDocs) {
-        genDocs.forEach((d: any) => {
-          list.push({
-            id: d.id,
-            nome: d.nome,
-            categoria: d.categoria,
-            propriedade_id: d.propriedade_id,
-            fazendaNome: d.propriedades?.nome_fazenda || 'Geral',
-            produtorNome: d.propriedades?.nome_produtor || 'N/A',
-            arquivo_url: d.arquivo_url,
-            origem: 'Armazenamento Geral',
-            data: d.created_at,
-            podeDeletar: true,
-          });
-        });
-      }
-
-      if (respData) {
-        respData.forEach((r: any) => {
-          list.push({
-            id: `resp-${r.id}`,
-            nome: `Princípio ${(r.perguntas_rtrs as any)?.secao || 'RTRS'} - Critério ${(r.perguntas_rtrs as any)?.numero_criterio || 'N/A'}`,
-            categoria: 'Checklist RTRS',
-            propriedade_id: r.auditorias?.propriedade_id,
-            fazendaNome: r.auditorias?.propriedades?.nome_fazenda || 'Fazenda',
-            produtorNome: r.auditorias?.propriedades?.nome_produtor || 'N/A',
-            arquivo_url: r.evidencia_url,
-            origem: r.auditorias?.status === 'Autoavaliação' ? 'Autoavaliação RTRS' : 'Auditoria In Loco',
-            data: (r as any).updated_at || r.created_at,
-            podeDeletar: false,
-          });
-        });
-      }
-
-      if (pendsData) {
-        pendsData.forEach((p: any) => {
-          list.push({
-            id: `pend-${p.id}`,
-            nome: p.titulo,
-            categoria: 'Regularização',
-            propriedade_id: p.propriedade_id,
-            fazendaNome: p.propriedades?.nome_fazenda || 'Fazenda',
-            produtorNome: p.propriedades?.nome_produtor || 'N/A',
-            arquivo_url: p.evidencia_url,
-            origem: `Resolução de Pendência (${p.status})`,
-            data: p.created_at,
-            podeDeletar: false,
-          });
-        });
-      }
-
-      list.sort((a, b) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime());
+      const list = await fetchUnifiedDocuments({
+        role: 'gestor',
+        fallbackProperties: propsData || [],
+      });
       setDocumentos(list);
     } catch (err) {
       console.error('Erro ao carregar documentos do gestor:', err);

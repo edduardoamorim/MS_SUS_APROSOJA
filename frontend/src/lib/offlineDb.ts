@@ -1569,6 +1569,25 @@ export async function cleanupAndMigrateLegacyQueue(): Promise<{
     console.warn('[OfflineDB] Erro na rotina de startup:', err);
   }
 
+  // 3. Remover chaves legadas obsoletas do localStorage (rtrs_draft_* e ms_deleted_ev_*)
+  // Nunca toca em chaves de sessão/auth do Supabase, ms_cached_role_* ou ms_ficha_fazenda_*
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const legacyKeysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && (key.startsWith('rtrs_draft_') || key.startsWith('ms_deleted_ev_'))) {
+          legacyKeysToRemove.push(key);
+        }
+      }
+      legacyKeysToRemove.forEach((k) => {
+        try {
+          localStorage.removeItem(k);
+        } catch {}
+      });
+    } catch {}
+  }
+
   return { cleanedMutations, deduplicatedJournal };
 }
 

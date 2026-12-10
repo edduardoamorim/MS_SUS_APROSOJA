@@ -110,20 +110,44 @@ export function consolidateAuditCriterios(params: {
   serverRows?: any[];
   localRows?: any[];
   pendingJournalRows?: any[];
+  remoteQuerySucceeded?: boolean;
+  pendingFileUrlsByKey?: Map<string, string>;
 }): {
   allCriterios: PanoramaCriterioItem[];
   answeredCriterios: PanoramaCriterioItem[];
   metrics: ConsolidatedRtrsMetrics;
 } {
-  const { targetAuditId, serverRows = [], localRows = [], pendingJournalRows = [] } = params;
+  const {
+    targetAuditId,
+    serverRows = [],
+    localRows = [],
+    pendingJournalRows = [],
+    remoteQuerySucceeded = false,
+    pendingFileUrlsByKey,
+  } = params;
 
   interface CandidateEntry {
     row: any;
+    source: 'journal' | 'server' | 'local';
     weight: number;
     updatedMs: number;
   }
 
   const bestByCanonId = new Map<string, CandidateEntry>();
+  const explicitDeletedIds = new Set<string>();
+  const serverIds = new Set<string>();
+
+  pendingJournalRows.forEach(r => {
+    const canonId = resolveCanonicalQuestionId(r);
+    if (canonId && (r?.is_explicit_delete === true || r?.evidencia_url === null)) {
+      explicitDeletedIds.add(canonId);
+    }
+  });
+
+  serverRows.forEach(r => {
+    const canonId = resolveCanonicalQuestionId(r);
+    if (canonId) serverIds.add(canonId);
+  });
 
   const considerRow = (row: any, source: 'journal' | 'server' | 'local') => {
     const canonId = resolveCanonicalQuestionId(row);
@@ -139,14 +163,14 @@ export function consolidateAuditCriterios(params: {
     const existing = bestByCanonId.get(canonId);
 
     if (!existing) {
-      bestByCanonId.set(canonId, { row, weight, updatedMs });
+      bestByCanonId.set(canonId, { row, source, weight, updatedMs });
       return;
     }
 
     if (weight > existing.weight) {
-      bestByCanonId.set(canonId, { row, weight, updatedMs });
+      bestByCanonId.set(canonId, { row, source, weight, updatedMs });
     } else if (weight === existing.weight && updatedMs > existing.updatedMs) {
-      bestByCanonId.set(canonId, { row, weight, updatedMs });
+      bestByCanonId.set(canonId, { row, source, weight, updatedMs });
     }
   };
 
@@ -161,7 +185,26 @@ export function consolidateAuditCriterios(params: {
     const chosen = bestByCanonId.get(q.id);
     const resp = chosen?.row;
     const answered = isRowAnswered(resp);
-    const isExplicitDelete = Boolean(resp?.is_explicit_delete);
+    const isExplicitDelete = Boolean(resp?.is_explicit_delete) || explicitDeletedIds.has(q.id);
+
+    let resolvedEvidence: string | null = null;
+    if (answered && !isExplicitDelete) {
+      let rawUrl = resp.evidencia_url ?? resp.evidencia;
+      if (chosen?.source === 'journal' && resp.file_blob && (!rawUrl || String(rawUrl).startsWith('blob:'))) {
+        try {
+          rawUrl = URL.createObjectURL(resp.file_blob);
+        } catch {}
+      }
+      if ((!rawUrl || String(rawUrl).startsWith('blob:')) && pendingFileUrlsByKey) {
+        const directKey = targetAuditId ? `${targetAuditId}_${q.id}` : '';
+        const rowKey = resp?.auditoria_id ? `${resp.auditoria_id}_${q.id}` : '';
+        rawUrl = pendingFileUrlsByKey.get(directKey) || pendingFileUrlsByKey.get(rowKey) || pendingFileUrlsByKey.get(q.id) || rawUrl;
+      }
+      if (remoteQuerySucceeded && chosen?.source === 'local' && !serverIds.has(q.id) && !pendingFileUrlsByKey?.has(q.id)) {
+        rawUrl = null;
+      }
+      resolvedEvidence = cleanEvidenceUrl(rawUrl);
+    }
 
     const item: PanoramaCriterioItem = {
       id: q.id,
@@ -172,7 +215,7 @@ export function consolidateAuditCriterios(params: {
       conforme: answered ? (resp.nao_se_aplica ? false : Boolean(resp.conforme)) : null,
       nao_se_aplica: answered ? Boolean(resp.nao_se_aplica) : false,
       observacao: answered ? (resp.observacoes ?? resp.observacao ?? '') : '',
-      evidencia: answered && !isExplicitDelete ? cleanEvidenceUrl(resp.evidencia_url ?? resp.evidencia) : null,
+      evidencia: resolvedEvidence,
     };
 
     allCriterios.push(item);

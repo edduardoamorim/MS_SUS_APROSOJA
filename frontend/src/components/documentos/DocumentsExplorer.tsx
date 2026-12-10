@@ -25,6 +25,7 @@ import EvidencePreviewModal from '../ui/EvidencePreviewModal';
 import { useToast } from '../../context/ToastContext';
 import { cleanEvidenceUrl, isPdfEvidence } from '../../lib/evidenceService';
 import { formatUltimaAlteracao } from '../../lib/dateUtils';
+import { normalizeDocumentCategory } from '../../services/documentsService';
 
 export interface DocumentExplorerItem {
   id: string;
@@ -82,21 +83,8 @@ function extractPrincipioNum(nome?: string): number | null {
   return null;
 }
 
-function normalizeCategoria(cat?: string): string {
-  const raw = (cat || '').trim();
-  const lower = raw.toLowerCase();
-  if (lower === 'checklist rtrs') return 'Checklist RTRS';
-  if (lower === 'regularização' || lower === 'regularizacao') return 'Regularização';
-  if (lower === 'car') return 'CAR';
-  if (lower === 'lau') return 'LAU';
-  if (lower === 'epi') return 'EPI';
-  if (lower === 'contrato') return 'Contrato';
-  if (lower === 'outros') return 'Outros';
-  return raw;
-}
-
 function getCategoryBadgeClass(categoria: string): string {
-  const norm = normalizeCategoria(categoria);
+  const norm = normalizeDocumentCategory(categoria);
   if (norm === 'CAR') return 'bg-indigo-50 border-indigo-200 text-indigo-700';
   if (norm === 'LAU') return 'bg-blue-50 border-blue-200 text-blue-700';
   if (norm === 'EPI') return 'bg-amber-50 border-amber-200 text-amber-700';
@@ -185,7 +173,7 @@ export default function DocumentsExplorer({
       const matchProp =
         selectedPropId === '' || String(doc.propriedade_id) === String(selectedPropId);
       const matchCat =
-        selectedCategoria === '' || normalizeCategoria(doc.categoria) === normalizeCategoria(selectedCategoria);
+        selectedCategoria === '' || normalizeDocumentCategory(doc.categoria) === normalizeDocumentCategory(selectedCategoria);
       return matchSearch && matchProp && matchCat;
     });
   }, [documentos, searchQuery, selectedPropId, selectedCategoria]);
@@ -333,7 +321,7 @@ export default function DocumentsExplorer({
           </div>
           <div>
             <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
-              {documentos.filter((d) => normalizeCategoria(d.categoria) === 'Checklist RTRS').length}
+              {documentos.filter((d) => normalizeDocumentCategory(d.categoria) === 'Checklist RTRS').length}
             </div>
             <div className="text-[11px] text-slate-500 font-bold uppercase tracking-wider">Evidências RTRS</div>
           </div>
@@ -345,7 +333,7 @@ export default function DocumentsExplorer({
           </div>
           <div>
             <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
-              {documentos.filter((d) => normalizeCategoria(d.categoria) === 'Regularização').length}
+              {documentos.filter((d) => normalizeDocumentCategory(d.categoria) === 'Regularização').length}
             </div>
             <div className="text-[11px] text-slate-500 font-bold uppercase tracking-wider">Regularizações</div>
           </div>
@@ -357,7 +345,7 @@ export default function DocumentsExplorer({
           </div>
           <div>
             <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
-              {documentos.filter((d) => ['CAR', 'LAU', 'EPI', 'Contrato', 'Outros'].includes(normalizeCategoria(d.categoria))).length}
+              {documentos.filter((d) => ['CAR', 'LAU', 'EPI', 'Contrato', 'Outros'].includes(normalizeDocumentCategory(d.categoria))).length}
             </div>
             <div className="text-[11px] text-slate-500 font-bold uppercase tracking-wider">Docs Gerais</div>
           </div>
@@ -469,7 +457,7 @@ export default function DocumentsExplorer({
             {(() => {
               const rawGen = docsFiltrados.filter(
                 (d) =>
-                  ['CAR', 'LAU', 'EPI', 'Contrato', 'Outros', 'Armazenamento Geral'].includes(normalizeCategoria(d.categoria)) ||
+                  ['CAR', 'LAU', 'EPI', 'Contrato', 'Outros', 'Armazenamento Geral'].includes(normalizeDocumentCategory(d.categoria)) ||
                   d.origem === 'Armazenamento Geral'
               );
               const genList = deduplicateLatestByCriterion
@@ -509,7 +497,7 @@ export default function DocumentsExplorer({
                             <span
                               className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border ${getCategoryBadgeClass(doc.categoria)}`}
                             >
-                              {normalizeCategoria(doc.categoria)}
+                              {normalizeDocumentCategory(doc.categoria)}
                             </span>
                             {renderSyncBadge(doc)}
                           </div>
@@ -561,7 +549,7 @@ export default function DocumentsExplorer({
                   doc.nome.includes(`Princípio ${principio.num}`) ||
                   pExtracted === principio.num ||
                   (principio.num === 1 &&
-                    normalizeCategoria(doc.categoria) === 'Checklist RTRS' &&
+                    normalizeDocumentCategory(doc.categoria) === 'Checklist RTRS' &&
                     !doc.nome.includes('Princípio') &&
                     !pExtracted)
                 );

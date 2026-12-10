@@ -12,6 +12,7 @@ import {
 import { supabase } from '../../lib/supabase';
 import { db } from '../../lib/offlineDb';
 import { consolidateAuditCriterios } from '../../lib/rtrsScoreUtils';
+import { normalizePerguntaId } from '../../constants/rtrsMapping';
 import { resolveFarmEtapa } from '../../lib/etapaUtils';
 import { resolveMunicipioFromCarOrName } from '../../lib/geoUtils';
 import { formatUltimaAlteracao } from '../../lib/dateUtils';
@@ -192,6 +193,7 @@ export default function AuditUnifiedInspectionModal({
         }
 
         let serverRows: any[] = [];
+        let remoteQuerySucceeded = false;
         try {
           const { data: respData, error: ansErr } = await supabase
             .from('respostas_auditoria')
@@ -203,6 +205,7 @@ export default function AuditUnifiedInspectionModal({
               nao_se_aplica,
               observacoes,
               evidencia_url,
+              evidencia_uploaded_at,
               updated_at,
               perguntas_rtrs (
                 id,
@@ -213,13 +216,17 @@ export default function AuditUnifiedInspectionModal({
               )
             `)
             .in('auditoria_id', auditIdsToQuery);
-          if (!ansErr && respData) serverRows = respData;
+          if (!ansErr && respData) {
+            serverRows = respData;
+            remoteQuerySucceeded = respData.length > 0;
+          }
         } catch {
           // offline fallback
         }
 
         let localRows: any[] = [];
         let pendingJournalRows: any[] = [];
+        const pendingFileUrlsByKey = new Map<string, string>();
         try {
           let localAuditIds = [resolvedAuditId];
           if (effectivePropId) {
@@ -232,12 +239,35 @@ export default function AuditUnifiedInspectionModal({
               new Set([...localAuditIds, ...localAuds.map((a) => a.id).filter(Boolean)])
             );
           }
-          const [cachedResps, journalItems] = await Promise.all([
+          const [cachedResps, journalItems, outboxFiles] = await Promise.all([
             db.cached_respostas.where('auditoria_id').anyOf(localAuditIds).toArray().catch(() => []),
-            db.sync_journal.where('auditoria_id').equals(resolvedAuditId).toArray().catch(() => []),
+            db.sync_journal.where('auditoria_id').anyOf(localAuditIds).toArray().catch(() => []),
+            db.outbox_files.toArray().catch(() => []),
           ]);
           localRows = cachedResps;
           pendingJournalRows = journalItems;
+
+          const localAuditIdSet = new Set(localAuditIds);
+          outboxFiles.forEach((f) => {
+            if (!f.file_blob && !f.public_url) return;
+            const pathOrName = f.storage_path || f.file_name || '';
+            const match = pathOrName.match(/evidencia_([0-9a-fA-F-]+)_([0-9a-fA-F-]+)/);
+            if (!match) return;
+            const audId = match[1];
+            const canonPergId = normalizePerguntaId(match[2]);
+            if (!localAuditIdSet.has(audId)) return;
+
+            let url = f.public_url || '';
+            if (!url && f.file_blob) {
+              try {
+                url = URL.createObjectURL(f.file_blob);
+              } catch {}
+            }
+            if (url) {
+              pendingFileUrlsByKey.set(`${audId}_${canonPergId}`, url);
+              pendingFileUrlsByKey.set(canonPergId, url);
+            }
+          });
         } catch {
           // ignore
         }
@@ -247,6 +277,8 @@ export default function AuditUnifiedInspectionModal({
           serverRows,
           localRows,
           pendingJournalRows,
+          remoteQuerySucceeded,
+          pendingFileUrlsByKey,
         });
         setAllPanoramaCriterios(allCriterios);
         setAnsweredCriterios(answered);
