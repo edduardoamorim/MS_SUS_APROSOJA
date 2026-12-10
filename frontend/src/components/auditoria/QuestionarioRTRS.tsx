@@ -276,8 +276,18 @@ export default function QuestionarioRTRS({
     initAutoavaliacao();
   }, [modo, propriedadeId, currentAuditoriaId]);
 
+  const TOMBSTONE_TTL_MS = 2 * 60 * 1000;
+
   const getCacheKey = () => {
-    const cleanName = (propriedadeNome || '').split('-')[0].trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+    if (
+      currentAuditoriaId &&
+      !currentAuditoriaId.startsWith('mock-') &&
+      !currentAuditoriaId.startsWith('assigned-pend-') &&
+      !currentAuditoriaId.startsWith('temp-')
+    ) {
+      return `rtrs_draft_${currentAuditoriaId}`;
+    }
+    const cleanName = (propriedadeNome || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
     return `rtrs_draft_${cleanName}`;
   };
 
@@ -289,8 +299,26 @@ export default function QuestionarioRTRS({
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          deletedEvidencesRef.current = parsed;
-          return parsed;
+          const now = Date.now();
+          const active: Record<string, number> = {};
+          let hadExpired = false;
+          Object.entries(parsed).forEach(([k, ts]) => {
+            const numTs = Number(ts);
+            if (!Number.isNaN(numTs) && now - numTs <= TOMBSTONE_TTL_MS) {
+              active[k] = numTs;
+            } else {
+              hadExpired = true;
+            }
+          });
+          if (hadExpired) {
+            if (Object.keys(active).length > 0) {
+              localStorage.setItem(getDeletedCacheKey(), JSON.stringify(active));
+            } else {
+              localStorage.removeItem(getDeletedCacheKey());
+            }
+          }
+          deletedEvidencesRef.current = active;
+          return active;
         }
       }
     } catch {}
@@ -315,7 +343,11 @@ export default function QuestionarioRTRS({
       delete next[canon];
       deletedEvidencesRef.current = next;
       try {
-        localStorage.setItem(getDeletedCacheKey(), JSON.stringify(next));
+        if (Object.keys(next).length > 0) {
+          localStorage.setItem(getDeletedCacheKey(), JSON.stringify(next));
+        } else {
+          localStorage.removeItem(getDeletedCacheKey());
+        }
       } catch {}
     }
   };
@@ -327,10 +359,14 @@ export default function QuestionarioRTRS({
       : loadDeletedTombstones();
     const delAt = map[canon];
     if (!delAt) return false;
+    if (Date.now() - delAt > TOMBSTONE_TTL_MS) {
+      clearEvidenceDeleted(canon);
+      return false;
+    }
     if (!serverUpdatedAt) return true;
     const srvMs = new Date(serverUpdatedAt).getTime();
     if (Number.isNaN(srvMs)) return true;
-    return srvMs <= delAt + 5000;
+    return srvMs <= delAt + 2000;
   };
 
   useEffect(() => {
@@ -401,12 +437,14 @@ export default function QuestionarioRTRS({
 
           if (cachedResps && cachedResps.length > 0) {
             cachedResps.forEach(r => {
-              loadedFromCache[r.pergunta_id] = {
+              const canonR = normalizePerguntaId(r.pergunta_id);
+              loadedFromCache[canonR] = {
                 conforme: r.conforme,
                 nao_se_aplica: !!r.nao_se_aplica,
                 observacao: r.observacoes || '',
                 evidenciaUrl: r.evidencia_url || null,
-                numero_criterio: r.numero_criterio
+                numero_criterio: r.numero_criterio,
+                updated_at: r.updated_at
               };
             });
           }
@@ -426,7 +464,8 @@ export default function QuestionarioRTRS({
                 nao_se_aplica: !!j.nao_se_aplica,
                 observacao: j.observacoes || '',
                 evidenciaUrl: evUrl || null,
-                numero_criterio: j.numero_criterio
+                numero_criterio: j.numero_criterio,
+                updated_at: j.updated_at
               };
               loadedFromCache[canonId] = entry;
               if (j.pergunta_id !== canonId) {
@@ -501,7 +540,7 @@ export default function QuestionarioRTRS({
                 const isDeleted =
                   deletedCacheQuestionsSet.has(pid) ||
                   deletedCacheQuestionsSet.has(canonPid) ||
-                  isEvidenceTombstoned(canonPid);
+                  isEvidenceTombstoned(canonPid, incoming?.updated_at);
                 const hasPendingChange = pendingCacheQuestionsSet.has(pid) || pendingCacheQuestionsSet.has(canonPid);
 
                 if (incoming && localDraft) {
@@ -753,9 +792,11 @@ export default function QuestionarioRTRS({
 
               const loadedRespostas: Record<string, any> = {};
               const cacheBatch: any[] = [];
+              const serverUpdatedAtMap = new Map<string, string | null>();
 
               finalServerRespostas.forEach((r: any) => {
                 const canonR = normalizePerguntaId(r.pergunta_id);
+                serverUpdatedAtMap.set(canonR, r.updated_at || null);
                 const rawObs = (r as any).observacoes || '';
                 const numCrit = (r as any).perguntas_rtrs?.numero_criterio || '';
                 let evUrl = cleanEvidenceUrl(r.evidencia_url);
@@ -764,6 +805,9 @@ export default function QuestionarioRTRS({
                 }
 
                 const tombstoned = isEvidenceTombstoned(canonR, r.updated_at);
+                if (!locallyDeletedEvidencias.has(canonR) && (!evUrl || !tombstoned)) {
+                  clearEvidenceDeleted(canonR);
+                }
                 if (locallyDeletedEvidencias.has(canonR) || tombstoned) {
                   locallyDeletedEvidencias.add(canonR);
                   evUrl = null;
@@ -842,7 +886,9 @@ export default function QuestionarioRTRS({
 
                   const incoming = loadedRespostas[pid] || loadedRespostas[canonPid];
                   const localDraft = prev[pid] || prev[canonPid];
-                  const isExplicitlyDeleted = locallyDeletedEvidencias.has(canonPid) || isEvidenceTombstoned(canonPid);
+                  const isExplicitlyDeleted =
+                    locallyDeletedEvidencias.has(canonPid) ||
+                    isEvidenceTombstoned(canonPid, serverUpdatedAtMap.get(canonPid));
                   const hasPendingLocalChange = pendingQuestionsSet.has(pid) || pendingQuestionsSet.has(canonPid);
 
                   if (incoming && localDraft) {

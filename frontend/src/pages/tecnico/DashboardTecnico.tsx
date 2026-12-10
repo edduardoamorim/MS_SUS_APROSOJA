@@ -540,34 +540,6 @@ export default function DashboardTecnico() {
           }
         });
 
-        // Varredura de rascunhos locais de questionário (localStorage) para não perder anexos legítimos
-        if (typeof localStorage !== 'undefined') {
-          try {
-            for (let i = 0; i < localStorage.length; i++) {
-              const k = localStorage.key(i);
-              if (k && k.startsWith('rtrs_draft_')) {
-                const rawDraft = localStorage.getItem(k);
-                if (rawDraft) {
-                  const draftObj = JSON.parse(rawDraft);
-                  if (draftObj && typeof draftObj === 'object') {
-                    Object.entries(draftObj).forEach(([rawPergId, val]: [string, any]) => {
-                      if (val?.evidenciaUrl && typeof val.evidenciaUrl === 'string') {
-                        const canon = normalizePerguntaId(rawPergId);
-                        cachedAudsList.forEach(a => {
-                          const strictKey = `${a.id}_${canon}`;
-                          if (!strictFileMap.has(strictKey) && !deletedEvidenceKeys.has(strictKey)) {
-                            strictFileMap.set(strictKey, val.evidenciaUrl);
-                          }
-                        });
-                      }
-                    });
-                  }
-                }
-              }
-            }
-          } catch (e) {}
-        }
-
         // Inserção deduplicada no localChecklistMap
         const upsertLocalChecklist = (incoming: any) => {
           const canonCrit = getCanonicalCrit(incoming);
@@ -622,6 +594,8 @@ export default function DashboardTecnico() {
               previewUrl = strictFileMap.get(strictKey)!;
             }
           }
+          const cleanPrev = cleanEvidenceUrl(previewUrl);
+          if (!cleanPrev) return;
 
           const isLocalPending = pendingEvidenceKeys.has(strictKey);
 
@@ -632,13 +606,13 @@ export default function DashboardTecnico() {
           upsertLocalChecklist({
             id: `resp-${r.auditoria_id}-${canonPergId}`,
             nome: critTitle,
-            categoria: 'CHECKLIST RTRS',
+            categoria: 'Checklist RTRS',
             propriedade_id: propId,
             auditoria_id: r.auditoria_id,
             pergunta_id: canonPergId,
             fazendaNome,
             produtorNome,
-            arquivo_url: previewUrl,
+            arquivo_url: cleanPrev,
             origem: 'Auditoria In Loco',
             data: dataEnvioReal,
             dataEnvioReal: dataEnvioReal,
@@ -680,7 +654,7 @@ export default function DashboardTecnico() {
           upsertLocalChecklist({
             id: `resp-${jItem.auditoria_id}-${canonPergId}`,
             nome: critTitle,
-            categoria: 'CHECKLIST RTRS',
+            categoria: 'Checklist RTRS',
             propriedade_id: propId,
             auditoria_id: jItem.auditoria_id,
             pergunta_id: canonPergId,
@@ -723,7 +697,7 @@ export default function DashboardTecnico() {
               upsertLocalChecklist({
                 id: `resp-${m.payload.auditoria_id}-${canonPergId}`,
                 nome: critTitle,
-                categoria: 'CHECKLIST RTRS',
+                categoria: 'Checklist RTRS',
                 propriedade_id: propId,
                 pergunta_id: canonPergId,
                 fazendaNome,
@@ -773,7 +747,7 @@ export default function DashboardTecnico() {
           upsertLocalChecklist({
             id: `resp-${auditId}-${canonPergId}`,
             nome: critTitle,
-            categoria: 'CHECKLIST RTRS',
+            categoria: 'Checklist RTRS',
             propriedade_id: propId,
             pergunta_id: canonPergId,
             fazendaNome,
@@ -792,7 +766,7 @@ export default function DashboardTecnico() {
           localPendsList.push({
             id: `pend-${p.id}`,
             nome: p.titulo,
-            categoria: 'REGULARIZAÇÃO',
+            categoria: 'Regularização',
             propriedade_id: p.propriedade_id,
             fazendaNome: prop.nome_fazenda || 'Fazenda',
             produtorNome: prop.nome_produtor || 'Produtor',
@@ -1040,7 +1014,7 @@ export default function DashboardTecnico() {
               remoteList.push({
                 id: `resp-${r.auditoria_id || ''}-${canonPergId}`,
                 nome: title,
-                categoria: 'CHECKLIST RTRS',
+                categoria: 'Checklist RTRS',
                 propriedade_id: propId,
                 auditoria_id: r.auditoria_id,
                 pergunta_id: canonPergId,
@@ -1065,7 +1039,7 @@ export default function DashboardTecnico() {
               remoteList.push({
                 id: `pend-${p.id}`,
                 nome: p.titulo,
-                categoria: 'REGULARIZAÇÃO',
+                categoria: 'Regularização',
                 propriedade_id: p.propriedade_id,
                 fazendaNome: propRel?.nome_fazenda || 'Fazenda',
                 produtorNome: propRel?.nome_produtor || 'N/A',
@@ -1078,18 +1052,21 @@ export default function DashboardTecnico() {
           });
         }
 
-        return remoteList;
+        return {
+          items: remoteList,
+          respQuerySucceeded: !respDataRes?.error && respDataRes?.data !== null
+        };
       };
 
       try {
-        const timeoutPromise = new Promise<any[]>((resolve) =>
+        const timeoutPromise = new Promise<{ items: any[]; respQuerySucceeded: boolean }>((resolve) =>
           setTimeout(() => {
             console.warn('[Docs] Timeout de 15s na busca remota de documentos.');
-            resolve([]);
+            resolve({ items: [], respQuerySucceeded: false });
           }, 15000)
         );
 
-        const fetchedRemote = await Promise.race([remoteFetchPromise(), timeoutPromise]);
+        const { items: fetchedRemote, respQuerySucceeded } = await Promise.race([remoteFetchPromise(), timeoutPromise]);
 
         // MESCLAGEM INTELIGENTE COM DEDUPLICAÇÃO ESTRITA POR CRITÉRIO E PROPRIEDADE
         const mergedMap = new Map<string, any>();
@@ -1099,8 +1076,8 @@ export default function DashboardTecnico() {
             const strictKey = `${doc.auditoria_id}_${normalizePerguntaId(doc.pergunta_id)}`;
             if (deletedEvidenceKeys.has(strictKey)) return;
           }
-          const canonPergId = doc.categoria === 'CHECKLIST RTRS' ? getCanonicalCrit(doc) : '';
-          const dedupKey = doc.categoria === 'CHECKLIST RTRS'
+          const canonPergId = doc.categoria === 'Checklist RTRS' ? getCanonicalCrit(doc) : '';
+          const dedupKey = doc.categoria === 'Checklist RTRS'
             ? `${doc.propriedade_id || doc.fazendaNome}_${canonPergId || doc.nome}`
             : doc.id;
 
@@ -1111,15 +1088,15 @@ export default function DashboardTecnico() {
         });
 
         localList.forEach(doc => {
-          const canonPergId = doc.categoria === 'CHECKLIST RTRS' ? getCanonicalCrit(doc) : '';
+          const canonPergId = doc.categoria === 'Checklist RTRS' ? getCanonicalCrit(doc) : '';
           const auditId = doc.auditoria_id || (doc.id && doc.id.startsWith('resp-') ? doc.id.split('-')[1] : '');
           const strictKey = `${auditId || ''}_${canonPergId}`;
 
-          if (doc.categoria === 'CHECKLIST RTRS' && deletedEvidenceKeys.has(strictKey)) {
+          if (doc.categoria === 'Checklist RTRS' && deletedEvidenceKeys.has(strictKey)) {
             return;
           }
 
-          const dedupKey = doc.categoria === 'CHECKLIST RTRS'
+          const dedupKey = doc.categoria === 'Checklist RTRS'
             ? `${doc.propriedade_id || doc.fazendaNome}_${canonPergId || doc.nome}`
             : doc.id;
 
@@ -1179,19 +1156,18 @@ export default function DashboardTecnico() {
               return; // Suprime a evidência excluída
             }
 
-            // AUTO-CURA (Self-Healing): Se o documento local tem URL válida (http... ou data:),
-            // mas não veio na query remota do Supabase (por exemplo, após sobrescrita concorrente),
-            // NÃO apaga! Mantém na tela e cura o registro no Supabase em segundo plano!
-            if (doc.categoria === 'CHECKLIST RTRS' && doc.arquivo_url && auditId && !auditId.startsWith('mock-')) {
-              const urlToRestore = doc.arquivo_url;
-              if (String(urlToRestore).startsWith('http') && canonPergId) {
-                supabase
-                  .from('respostas_auditoria')
-                  .update({ evidencia_url: urlToRestore, updated_at: new Date().toISOString() })
-                  .eq('auditoria_id', auditId)
-                  .eq('pergunta_id', canonPergId)
-                  .then(() => {});
+            // Se o servidor respondeu com sucesso e não possui mais evidência para esse critério (e não há upload pendente),
+            // limpa o cache local obsoleto e não exibe item fantasma.
+            if (doc.categoria === 'Checklist RTRS' && respQuerySucceeded && !hasPendingQueue) {
+              if (auditId && canonPergId) {
+                db.cached_respostas
+                  .where('auditoria_id')
+                  .equals(auditId)
+                  .and(r => normalizePerguntaId(r.pergunta_id) === canonPergId)
+                  .modify({ evidencia_url: null, evidencia_uploaded_at: null, data_envio: null })
+                  .catch(() => {});
               }
+              return;
             }
 
             mergedMap.set(dedupKey, {
@@ -1204,7 +1180,7 @@ export default function DashboardTecnico() {
         // BLINDAGEM FINAL CONTRA REPETIÇÕES: Garante unicidade estrita por critério + fazenda
         const finalUniqueMap = new Map<string, any>();
         Array.from(mergedMap.values()).forEach(item => {
-          const canonCrit = item.categoria === 'CHECKLIST RTRS'
+          const canonCrit = item.categoria === 'Checklist RTRS'
             ? (getCanonicalCrit(item) || item.nome)
             : item.id;
           const uniqueKey = `${item.propriedade_id || item.fazendaNome}_${item.categoria}_${canonCrit}`;
@@ -1240,7 +1216,7 @@ export default function DashboardTecnico() {
         if (localList.length > 0) {
           const finalLocalUnique = new Map<string, any>();
           localList.forEach(item => {
-            const canonCrit = item.categoria === 'CHECKLIST RTRS'
+            const canonCrit = item.categoria === 'Checklist RTRS'
               ? (getCanonicalCrit(item) || item.nome)
               : item.id;
             const uniqueKey = `${item.propriedade_id || item.fazendaNome}_${item.categoria}_${canonCrit}`;
