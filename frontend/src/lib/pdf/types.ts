@@ -68,6 +68,7 @@ export interface CriterioReportItem {
   status: 'Conforme' | 'Não Conforme' | 'Não se Aplica' | 'Pendente';
   observacao: string;
   evidenciaUrl?: string | null;
+  evidenciasUrls?: string[];
   evidenciaBase64?: string | null;
 }
 
@@ -78,6 +79,7 @@ export interface NaoConformidadePrioritaria {
   prazo: string;
   observacao: string;
   evidenciaUrl?: string | null;
+  evidenciasUrls?: string[];
   evidenciaBase64?: string | null;
 }
 

@@ -1,5 +1,6 @@
 import { normalizePerguntaId } from '../constants/rtrsMapping';
 import { supabase, supabaseUrl, supabaseAnonKey } from '../lib/supabase';
+import { extractEvidenceList, MAX_EVIDENCES_PER_CRITERION, type EvidenceAttachment } from '../lib/evidenceService';
 import {
   db,
   getPendingJournalItems,
@@ -261,6 +262,97 @@ class SyncEngine {
       text.includes('token is expired') ||
       text.includes('expired token')
     );
+  }
+
+  private async uploadBlobToEvidenceStorage(
+    safeBlob: Blob,
+    safeMime: string,
+    storagePath: string
+  ): Promise<string> {
+    const cleanPath = storagePath.replace(/^evidencias\//, '');
+    let lastStorageError: any = null;
+
+    try {
+      let uploadRes = await supabase.storage
+        .from('evidencias')
+        .upload(cleanPath, safeBlob, {
+          cacheControl: '3600',
+          upsert: true,
+          contentType: safeMime
+        });
+
+      if (uploadRes.error && this.isRlsOrAuthError(uploadRes.error)) {
+        const { data: refData } = await supabase.auth.refreshSession();
+        if (refData?.session?.access_token) {
+          this._currentSession = refData.session;
+          this._lastAccessToken = refData.session.access_token;
+          uploadRes = await supabase.storage
+            .from('evidencias')
+            .upload(cleanPath, safeBlob, {
+              cacheControl: '3600',
+              upsert: true,
+              contentType: safeMime
+            });
+        }
+      }
+
+      if (!uploadRes.error) {
+        const { data: pubData } = supabase.storage.from('evidencias').getPublicUrl(cleanPath);
+        if (pubData?.publicUrl) return pubData.publicUrl;
+      } else {
+        lastStorageError = uploadRes.error;
+      }
+    } catch (upEx: any) {
+      lastStorageError = upEx;
+    }
+
+    if (this.isRlsOrAuthError(lastStorageError)) {
+      throw lastStorageError;
+    }
+
+    try {
+      const secRes = await supabase.storage
+        .from('documentos-e-midias')
+        .upload(cleanPath, safeBlob, {
+          cacheControl: '3600',
+          upsert: true,
+          contentType: safeMime
+        });
+      if (!secRes.error) {
+        const { data: secPub } = supabase.storage.from('documentos-e-midias').getPublicUrl(cleanPath);
+        if (secPub?.publicUrl) return secPub.publicUrl;
+      } else {
+        lastStorageError = secRes.error;
+      }
+    } catch (secEx: any) {
+      lastStorageError = secEx;
+    }
+
+    if (this.isRlsOrAuthError(lastStorageError)) {
+      throw lastStorageError;
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw lastStorageError || new Error('Dispositivo sem conexão física para upload');
+    }
+
+    const b64 = await this.blobToBase64(safeBlob);
+    if (b64 && b64.startsWith('data:')) {
+      return b64;
+    }
+    throw lastStorageError || new Error('Falha ao gerar URL do anexo');
+  }
+
+  private async removeStorageUrl(url: string): Promise<void> {
+    if (!url || !url.startsWith('http')) return;
+    try {
+      const pubMatch = url.match(/\/storage\/v1\/object\/public\/([^/]+)\/(.+)/);
+      if (pubMatch) {
+        const bucket = pubMatch[1];
+        const pathInBucket = decodeURIComponent(pubMatch[2].split('?')[0]);
+        await supabase.storage.from(bucket).remove([pathInBucket]);
+      }
+    } catch {}
   }
 
   private async ensureParentAuditoriaExists(auditoriaId: string): Promise<boolean> {
@@ -1101,7 +1193,14 @@ class SyncEngine {
 
       for (const item of eligibleJournal) {
         const isExplicitDel = item.is_explicit_delete === true || item.evidencia_url === null;
-        const hasMedia = item.file_blob || (item.evidencia_url && item.evidencia_url.startsWith('data:')) || isExplicitDel;
+        const hasPendingMulti = Boolean(item.pending_attachments && item.pending_attachments.length > 0);
+        const hasRemovedUrls = Boolean(item.removed_urls && item.removed_urls.length > 0);
+        const hasMedia =
+          hasPendingMulti ||
+          hasRemovedUrls ||
+          Boolean(item.file_blob) ||
+          Boolean(item.evidencia_url && item.evidencia_url.startsWith('data:')) ||
+          isExplicitDel;
         if (!hasMedia) {
           textJournalItems.push(item);
         } else {
@@ -1302,9 +1401,48 @@ class SyncEngine {
         try {
           let publicUrl: string | null = item.evidencia_url || null;
           const isExplicitDelete = item.is_explicit_delete === true || item.evidencia_url === null;
+          const uploadedMultiAttachments: EvidenceAttachment[] = [];
+          const previewToRemoteUrl = new Map<string, string>();
+          const nowUploadIso = new Date().toISOString();
 
-          // PASSO A (Upload Storage Blindado): Reconstrói o Blob em memória (iOS Safari safe) e tenta buckets 'evidencias' -> 'documentos-e-midias' -> fallback DataURL
-          if (!isExplicitDelete && (item.file_blob || (item.evidencia_url && item.evidencia_url.startsWith('data:')))) {
+          // PASSO A.0 (Multi-Anexos): Upload de pending_attachments se houver
+          if (!isExplicitDelete && item.pending_attachments && item.pending_attachments.length > 0) {
+            for (const pa of item.pending_attachments) {
+              const safePayload = await this.getSafeUploadBlob(
+                pa.file_blob,
+                pa.preview_url,
+                pa.mime_type || 'image/jpeg'
+              );
+              if (!safePayload || safePayload.blob.size === 0) continue;
+              const uploadedUrl = await this.uploadBlobToEvidenceStorage(
+                safePayload.blob,
+                safePayload.mimeType,
+                pa.storage_path || `evidencia_${item.auditoria_id}_${canonicalPerguntaId}_${pa.created_at || Date.now()}.jpg`
+              );
+              if (pa.preview_url) {
+                previewToRemoteUrl.set(pa.preview_url, uploadedUrl);
+              }
+              uploadedMultiAttachments.push({
+                url: uploadedUrl,
+                uploaded_at: nowUploadIso,
+                nome: pa.file_name,
+                mime_type: safePayload.mimeType
+              });
+            }
+            if (uploadedMultiAttachments.length > 0 && (!publicUrl || publicUrl.startsWith('blob:') || publicUrl.startsWith('data:'))) {
+              publicUrl = uploadedMultiAttachments[0].url;
+            }
+          }
+
+          // Remoção seletiva de anexos excluídos (removed_urls)
+          if (item.removed_urls && item.removed_urls.length > 0) {
+            for (const remUrl of item.removed_urls) {
+              await this.removeStorageUrl(remUrl);
+            }
+          }
+
+          // PASSO A (Upload Storage Blindado legado): Reconstrói o Blob em memória (iOS Safari safe) e tenta buckets 'evidencias' -> 'documentos-e-midias' -> fallback DataURL
+          if (!isExplicitDelete && (!item.pending_attachments || item.pending_attachments.length === 0) && (item.file_blob || (item.evidencia_url && item.evidencia_url.startsWith('data:')))) {
             const safePayload = await this.getSafeUploadBlob(
               item.file_blob,
               item.evidencia_url,
@@ -1577,6 +1715,41 @@ class SyncEngine {
             ? null
             : (remoteEvidenciaUrl || freshCachedEvidenciaUrl || (item.evidencia_url && !item.evidencia_url.startsWith('blob:') ? item.evidencia_url : null));
 
+          // Consolidação multi-anexo (evidencias JSONB)
+          const removedSet = new Set(item.removed_urls || []);
+          let finalEvidencias: EvidenceAttachment[] = [];
+          if (!effectiveExplicitDelete) {
+            const baseList = extractEvidenceList({
+              evidencias: item.evidencias,
+              evidencia_url: finalEvidenciaUrl,
+              evidencia_uploaded_at: nowIso,
+              updated_at: nowIso
+            });
+            const mergedList: EvidenceAttachment[] = [];
+            const seenUrls = new Set<string>();
+
+            for (const ev of baseList) {
+              const mapped = previewToRemoteUrl.get(ev.url) || ev.url;
+              if (!mapped || mapped.startsWith('blob:') || removedSet.has(mapped) || removedSet.has(ev.url)) continue;
+              if (!seenUrls.has(mapped)) {
+                seenUrls.add(mapped);
+                mergedList.push({ ...ev, url: mapped });
+              }
+            }
+            for (const up of uploadedMultiAttachments) {
+              if (!removedSet.has(up.url) && !seenUrls.has(up.url)) {
+                seenUrls.add(up.url);
+                mergedList.push(up);
+              }
+            }
+            if (finalEvidenciaUrl && !finalEvidenciaUrl.startsWith('blob:') && !removedSet.has(finalEvidenciaUrl) && !seenUrls.has(finalEvidenciaUrl)) {
+              seenUrls.add(finalEvidenciaUrl);
+              mergedList.push({ url: finalEvidenciaUrl, uploaded_at: nowIso });
+            }
+            finalEvidencias = mergedList.slice(0, MAX_EVIDENCES_PER_CRITERION);
+            finalEvidenciaUrl = finalEvidencias[0]?.url || null;
+          }
+
           const payload: any = {
             auditoria_id: targetAuditoriaId,
             pergunta_id: canonicalPerguntaId, // UUID canônico garantido!
@@ -1586,12 +1759,20 @@ class SyncEngine {
             updated_at: nowIso
           };
 
-          // BLINDAGEM DE OURO: Só inclui evidencia_url se for exclusão explícita OU se tiver uma URL válida.
+          // BLINDAGEM DE OURO: Só inclui evidencia_url/evidencias se for exclusão explícita OU se tiver URLs válidas.
           // NUNCA envia evidencia_url: null quando for apenas alteração de conformidade/observação!
           if (effectiveExplicitDelete) {
             payload.evidencia_url = null;
+            payload.evidencias = [];
+          } else if (finalEvidencias.length > 0) {
+            payload.evidencias = finalEvidencias;
+            payload.evidencia_url = finalEvidencias[0].url;
           } else if (finalEvidenciaUrl) {
             payload.evidencia_url = finalEvidenciaUrl;
+            payload.evidencias = [{ url: finalEvidenciaUrl, uploaded_at: nowIso }];
+          } else if (removedSet.size > 0) {
+            payload.evidencia_url = null;
+            payload.evidencias = [];
           }
 
           console.log('[SYNC ENGINE] Passo B: Upsert Postgres em respostas_auditoria com payload sanitizado:', payload);
@@ -1673,6 +1854,7 @@ class SyncEngine {
             nao_se_aplica: currentNaoSeAplica ?? false,
             observacoes: currentObservacoes || '',
             evidencia_url: finalResolvedUrl,
+            evidencias: finalEvidencias,
             numero_criterio: item.numero_criterio,
             updated_at: nowIso,
             evidencia_uploaded_at: preservedUploadedAt,

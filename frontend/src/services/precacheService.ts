@@ -1,5 +1,6 @@
 import { RTRS_CRITERIO_TO_UUID, normalizePerguntaId } from '../constants/rtrsMapping';
 import { getCanonicalRtrsQuestion } from '../lib/rtrsScoreUtils';
+import { extractEvidenceList } from '../lib/evidenceService';
 import { supabase } from '../lib/supabase';
 import { resolveFarmEtapa } from '../lib/etapaUtils';
 import {
@@ -210,7 +211,7 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
       try {
         const { data: latestResps } = await supabase
           .from('respostas_auditoria')
-          .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, evidencia_uploaded_at, updated_at')
+          .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, evidencias, evidencia_uploaded_at, updated_at')
           .order('updated_at', { ascending: false })
           .limit(1000);
 
@@ -221,13 +222,15 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
             const key = `${lr.auditoria_id}_${canonId}`;
             // Preserva qualquer alteração que o técnico tenha feito localmente e ainda esteja na outbox/journal deste aparelho
             if (!pendingKeys.has(key)) {
+              const evList = extractEvidenceList(lr);
               toUpdate.push({
                 auditoria_id: lr.auditoria_id,
                 pergunta_id: canonId,
                 conforme: lr.conforme,
                 nao_se_aplica: lr.nao_se_aplica,
                 observacoes: lr.observacoes,
-                evidencia_url: lr.evidencia_url,
+                evidencia_url: evList[0]?.url || lr.evidencia_url || null,
+                evidencias: evList,
                 evidencia_uploaded_at: (lr as any).evidencia_uploaded_at || null,
                 data_envio: (lr as any).evidencia_uploaded_at || null,
                 updated_at: lr.updated_at
@@ -400,7 +403,7 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
     try {
       const { data: respData, error: rErr } = await supabase
         .from('respostas_auditoria')
-        .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, evidencia_uploaded_at, updated_at');
+        .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, evidencias, evidencia_uploaded_at, updated_at');
 
       if (!rErr && respData) {
         respostasCount = respData.length;
@@ -433,13 +436,23 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
             finalEvUrl = localItem.evidencia_url;
           }
 
+          const evList = deletedEvidenceKeys.has(strictKey)
+            ? []
+            : extractEvidenceList({
+                evidencias: (r as any).evidencias,
+                evidencia_url: finalEvUrl,
+                evidencia_uploaded_at: (r as any).evidencia_uploaded_at || localItem?.evidencia_uploaded_at || r.updated_at || null,
+                updated_at: r.updated_at
+              });
+
           return {
             auditoria_id: r.auditoria_id,
             pergunta_id: canonPergId,
             conforme: r.conforme,
             nao_se_aplica: !!r.nao_se_aplica,
             observacoes: r.observacoes || '',
-            evidencia_url: finalEvUrl,
+            evidencia_url: evList[0]?.url || finalEvUrl,
+            evidencias: evList,
             numero_criterio: getCanonicalRtrsQuestion(canonPergId)?.numero_criterio,
             updated_at: r.updated_at,
             evidencia_uploaded_at: finalEvUrl ? ((r as any).evidencia_uploaded_at || localItem?.evidencia_uploaded_at || r.updated_at || null) : null,

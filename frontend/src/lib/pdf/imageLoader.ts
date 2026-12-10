@@ -120,13 +120,23 @@ export async function getAppLogoDataUrl(): Promise<string | null> {
 /**
  * Carrega múltiplas imagens de evidência em lote com controle de concorrência.
  */
-export async function batchLoadEvidenceImages<T extends { evidenciaUrl?: string | null }>(
+export async function batchLoadEvidenceImages<T extends { evidenciaUrl?: string | null; evidenciasUrls?: string[] }>(
   items: T[],
   onProgress?: (progressPercent: number) => void,
   concurrency = 4
 ): Promise<Map<string, string>> {
   const result = new Map<string, string>();
-  const toLoad = items.filter(it => it.evidenciaUrl && typeof it.evidenciaUrl === 'string');
+  const urlSet = new Set<string>();
+  for (const it of items) {
+    if (Array.isArray(it.evidenciasUrls) && it.evidenciasUrls.length > 0) {
+      it.evidenciasUrls.forEach((u) => {
+        if (u && typeof u === 'string') urlSet.add(u);
+      });
+    } else if (it.evidenciaUrl && typeof it.evidenciaUrl === 'string') {
+      urlSet.add(it.evidenciaUrl);
+    }
+  }
+  const toLoad = Array.from(urlSet);
   const total = toLoad.length;
 
   if (total === 0) {
@@ -140,8 +150,7 @@ export async function batchLoadEvidenceImages<T extends { evidenciaUrl?: string 
   async function worker() {
     while (index < toLoad.length) {
       const currentIdx = index++;
-      const item = toLoad[currentIdx];
-      const url = item.evidenciaUrl!;
+      const url = toLoad[currentIdx];
       try {
         const dataUrl = await loadImageAsDataUrl(url, 800, 800, 0.75);
         if (dataUrl) {

@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { db, getPendingEvidenceKeys } from '../lib/offlineDb';
-import { cleanEvidenceUrl } from '../lib/evidenceService';
+import { cleanEvidenceUrl, extractEvidenceList, extractEvidenceUrls } from '../lib/evidenceService';
 import { normalizePerguntaId } from '../constants/rtrsMapping';
 import { getCanonicalRtrsQuestion } from '../lib/rtrsScoreUtils';
 import type { DocumentExplorerItem } from '../components/documentos/DocumentsExplorer';
@@ -256,11 +256,12 @@ export async function fetchUnifiedDocuments(
         const strictKey = `${r.auditoria_id}_${canonPergId}`;
         if (deletedEvidenceKeys.has(strictKey)) return;
 
-        let previewUrl = r.evidencia_url;
-        if (!previewUrl || previewUrl.startsWith('blob:')) {
-          previewUrl = strictFileMap.get(strictKey) || null;
+        let urlsList = extractEvidenceUrls(r);
+        if (urlsList.length === 0 && strictFileMap.has(strictKey)) {
+          const fallbackUrl = cleanEvidenceUrl(strictFileMap.get(strictKey));
+          if (fallbackUrl) urlsList = [fallbackUrl];
         }
-        const cleanPrev = cleanEvidenceUrl(previewUrl);
+        const cleanPrev = urlsList[0] || null;
         if (!cleanPrev) return;
 
         const { propId, fazendaNome, produtorNome } = resolveFarmInfo(r.auditoria_id);
@@ -277,6 +278,7 @@ export async function fetchUnifiedDocuments(
           fazendaNome,
           produtorNome,
           arquivo_url: cleanPrev,
+          arquivos_urls: urlsList,
           origem: 'Auditoria In Loco',
           data: dataEnvioReal,
           dataEnvioReal,
@@ -289,22 +291,36 @@ export async function fetchUnifiedDocuments(
 
       localJournal.forEach((jItem) => {
         if (jItem.is_explicit_delete || jItem.evidencia_url === null) return;
-        if (!jItem.file_blob && !jItem.evidencia_url) return;
+        const hasPendingMulti = Boolean(jItem.pending_attachments && jItem.pending_attachments.length > 0);
+        if (!jItem.file_blob && !jItem.evidencia_url && !hasPendingMulti) return;
 
         const canonPergId = normalizePerguntaId(jItem.pergunta_id);
         const strictKey = `${jItem.auditoria_id}_${canonPergId}`;
         if (deletedEvidenceKeys.has(strictKey)) return;
 
-        let previewUrl = jItem.evidencia_url || '';
+        const multiUrls: string[] = extractEvidenceUrls(jItem);
         if (jItem.file_blob) {
           try {
-            previewUrl = URL.createObjectURL(jItem.file_blob);
+            const bUrl = cleanEvidenceUrl(URL.createObjectURL(jItem.file_blob));
+            if (bUrl && !multiUrls.includes(bUrl)) multiUrls.unshift(bUrl);
           } catch {}
         }
-        if (!previewUrl && strictFileMap.has(strictKey)) {
-          previewUrl = strictFileMap.get(strictKey)!;
+        if (jItem.pending_attachments) {
+          jItem.pending_attachments.forEach((pa) => {
+            let pUrl = cleanEvidenceUrl(pa.preview_url);
+            if ((!pUrl || pUrl.startsWith('blob:')) && pa.file_blob) {
+              try {
+                pUrl = cleanEvidenceUrl(URL.createObjectURL(pa.file_blob));
+              } catch {}
+            }
+            if (pUrl && !multiUrls.includes(pUrl)) multiUrls.push(pUrl);
+          });
         }
-        const cleanPrev = cleanEvidenceUrl(previewUrl);
+        if (multiUrls.length === 0 && strictFileMap.has(strictKey)) {
+          const sUrl = cleanEvidenceUrl(strictFileMap.get(strictKey));
+          if (sUrl) multiUrls.push(sUrl);
+        }
+        const cleanPrev = multiUrls[0] || null;
         if (!cleanPrev) return;
 
         const { propId, fazendaNome, produtorNome } = resolveFarmInfo(jItem.auditoria_id);
@@ -321,6 +337,7 @@ export async function fetchUnifiedDocuments(
           fazendaNome,
           produtorNome,
           arquivo_url: cleanPrev,
+          arquivos_urls: multiUrls,
           origem: 'Auditoria In Loco',
           data: dataEnvioReal,
           dataEnvioReal,
@@ -482,6 +499,7 @@ export async function fetchUnifiedDocuments(
             nao_se_aplica,
             observacoes,
             evidencia_url,
+            evidencias,
             evidencia_uploaded_at,
             created_at,
             updated_at,
@@ -565,7 +583,8 @@ export async function fetchUnifiedDocuments(
 
         const toCacheMap = new Map<string, any>();
         respData.forEach((r: any) => {
-          const cleanRemoteUrl = cleanEvidenceUrl(r.evidencia_url);
+          const evList = extractEvidenceList(r);
+          const cleanRemoteUrl = evList[0]?.url || cleanEvidenceUrl(r.evidencia_url);
           if (!r.auditoria_id || !r.pergunta_id || !cleanRemoteUrl) return;
           const canonPergId = normalizePerguntaId(r.pergunta_id);
           const dedupKey = `${r.auditoria_id}_${canonPergId}`;
@@ -585,6 +604,7 @@ export async function fetchUnifiedDocuments(
             nao_se_aplica: !!(r.nao_se_aplica ?? existing?.nao_se_aplica),
             observacoes: r.observacoes !== undefined && r.observacoes !== null ? r.observacoes : existing?.observacoes || '',
             evidencia_url: cleanRemoteUrl,
+            evidencias: evList,
             numero_criterio: r.perguntas_rtrs?.numero_criterio || existing?.numero_criterio,
             created_at: r.created_at || existing?.created_at,
             updated_at: r.updated_at || existing?.updated_at || new Date().toISOString(),
@@ -625,7 +645,8 @@ export async function fetchUnifiedDocuments(
 
     if (respData) {
       respData.forEach((r: any) => {
-        const cleanUrl = cleanEvidenceUrl(r.evidencia_url);
+        const urlsList = extractEvidenceUrls(r);
+        const cleanUrl = urlsList[0] || cleanEvidenceUrl(r.evidencia_url);
         if (!cleanUrl) return;
         const audit = Array.isArray(r.auditorias) ? r.auditorias[0] : r.auditorias;
         const propRel = Array.isArray(audit?.propriedades) ? audit.propriedades[0] : audit?.propriedades;
@@ -647,6 +668,7 @@ export async function fetchUnifiedDocuments(
           fazendaNome: propRel?.nome_fazenda || audit?.nome_fazenda || fallbackFarm.fazendaNome || 'Fazenda',
           produtorNome: propRel?.nome_produtor || audit?.nome_produtor || fallbackFarm.produtorNome || 'N/A',
           arquivo_url: cleanUrl,
+          arquivos_urls: urlsList.length > 0 ? urlsList : [cleanUrl],
           origem: audit?.status === 'Autoavaliação' ? 'Autoavaliação RTRS' : 'Auditoria In Loco',
           data: dataEnvioReal,
           dataEnvioReal,
@@ -736,6 +758,12 @@ export async function fetchUnifiedDocuments(
         const isTrulyPending = hasPendingQueue || (isLocalBlob && !existing.arquivo_url);
         const preferLocal = isTrulyPending || (!existing.arquivo_url && !!doc.arquivo_url);
         const finalUrl = preferLocal && doc.arquivo_url ? doc.arquivo_url : existing.arquivo_url || doc.arquivo_url;
+        const mergedUrls = Array.from(
+          new Set([
+            ...(existing.arquivos_urls || (existing.arquivo_url ? [existing.arquivo_url] : [])),
+            ...(doc.arquivos_urls || (doc.arquivo_url ? [doc.arquivo_url] : [])),
+          ])
+        );
 
         mergedMap.set(dedupKey, {
           ...existing,
@@ -747,6 +775,7 @@ export async function fetchUnifiedDocuments(
           data: preferLocal ? doc.data : existing.data || doc.data,
           dataEnvioReal: preferLocal ? doc.dataEnvioReal : existing.dataEnvioReal || doc.dataEnvioReal,
           arquivo_url: finalUrl,
+          arquivos_urls: mergedUrls.length > 0 ? mergedUrls : (finalUrl ? [finalUrl] : []),
         });
       } else {
         if (doc.categoria === 'Checklist RTRS' && respQuerySucceeded && !hasPendingQueue) {

@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   ExternalLink,
   FileText,
@@ -13,6 +15,8 @@ import { cleanEvidenceUrl, isPdfEvidence } from '../../lib/evidenceService';
 
 export interface EvidencePreviewModalProps {
   url: string | null;
+  urls?: string[] | null;
+  initialIndex?: number;
   onClose: () => void;
   title?: string;
   onRecoverUrl?: (failedUrl: string) => Promise<string | null>;
@@ -20,24 +24,69 @@ export interface EvidencePreviewModalProps {
 
 export default function EvidencePreviewModal({
   url,
+  urls,
+  initialIndex = 0,
   onClose,
   title,
   onRecoverUrl,
 }: EvidencePreviewModalProps) {
-  const normalizedInput = url ? cleanEvidenceUrl(url) : null;
-  const [activeUrl, setActiveUrl] = useState<string | null>(normalizedInput);
+  const galleryUrls = useMemo(() => {
+    const rawList = urls && urls.length > 0 ? urls : url ? [url] : [];
+    const seen = new Set<string>();
+    const cleanList: string[] = [];
+    rawList.forEach((raw) => {
+      const cleaned = cleanEvidenceUrl(raw);
+      if (cleaned && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        cleanList.push(cleaned);
+      }
+    });
+    return cleanList;
+  }, [url, urls]);
+
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [recoveredOverride, setRecoveredOverride] = useState<string | null>(null);
   const [imgError, setImgError] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [attemptedAutoRecover, setAttemptedAutoRecover] = useState(false);
 
   useEffect(() => {
-    setActiveUrl(url ? cleanEvidenceUrl(url) : null);
+    const safeIdx = Math.max(0, Math.min(initialIndex, Math.max(0, galleryUrls.length - 1)));
+    setCurrentIndex(safeIdx);
+    setRecoveredOverride(null);
     setImgError(false);
     setRecovering(false);
     setAttemptedAutoRecover(false);
-  }, [url]);
+  }, [url, urls, initialIndex, galleryUrls.length]);
 
+  useEffect(() => {
+    setRecoveredOverride(null);
+    setImgError(false);
+    setRecovering(false);
+    setAttemptedAutoRecover(false);
+  }, [currentIndex]);
+
+  useEffect(() => {
+    if (galleryUrls.length === 0) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowRight' && galleryUrls.length > 1) {
+        setCurrentIndex((prev) => (prev + 1) % galleryUrls.length);
+      } else if (e.key === 'ArrowLeft' && galleryUrls.length > 1) {
+        setCurrentIndex((prev) => (prev - 1 + galleryUrls.length) % galleryUrls.length);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [galleryUrls.length, onClose]);
+
+  const activeUrl = recoveredOverride || galleryUrls[currentIndex] || null;
   if (!activeUrl) return null;
+
+  const hasMultiple = galleryUrls.length > 1;
+  const goPrev = () => setCurrentIndex((prev) => (prev - 1 + galleryUrls.length) % galleryUrls.length);
+  const goNext = () => setCurrentIndex((prev) => (prev + 1) % galleryUrls.length);
 
   const isPdf = isPdfEvidence(activeUrl);
   const isExternalHttp =
@@ -50,7 +99,7 @@ export default function EvidencePreviewModal({
     try {
       const recovered = await onRecoverUrl(activeUrl);
       if (recovered && recovered !== activeUrl) {
-        setActiveUrl(cleanEvidenceUrl(recovered) || recovered);
+        setRecoveredOverride(cleanEvidenceUrl(recovered) || recovered);
         setImgError(false);
       } else {
         setImgError(true);
@@ -60,6 +109,40 @@ export default function EvidencePreviewModal({
     } finally {
       setRecovering(false);
     }
+  };
+
+  const renderThumbnailsBar = () => {
+    if (!hasMultiple) return null;
+    return (
+      <div className="mt-2.5 flex items-center gap-2 overflow-x-auto max-w-full px-2 py-1">
+        {galleryUrls.map((gUrl, idx) => {
+          const isThumbPdf = isPdfEvidence(gUrl);
+          const isActive = idx === currentIndex;
+          return (
+            <button
+              key={`${gUrl}-${idx}`}
+              type="button"
+              onClick={() => setCurrentIndex(idx)}
+              className={`w-12 h-12 rounded-xl overflow-hidden border-2 shrink-0 flex items-center justify-center transition-all cursor-pointer ${
+                isActive
+                  ? 'border-emerald-400 ring-2 ring-emerald-400/40 scale-105 bg-slate-800'
+                  : 'border-slate-700 opacity-70 hover:opacity-100 bg-slate-900'
+              }`}
+              title={`Anexo ${idx + 1} de ${galleryUrls.length}`}
+            >
+              {isThumbPdf ? (
+                <div className="flex flex-col items-center justify-center text-emerald-300">
+                  <FileText className="w-4 h-4" />
+                  <span className="text-[8px] font-black">PDF</span>
+                </div>
+              ) : (
+                <img src={gUrl} alt={`Miniatura ${idx + 1}`} className="w-full h-full object-cover" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+    );
   };
 
   if (isPdf) {
@@ -78,8 +161,33 @@ export default function EvidencePreviewModal({
               <span className="font-extrabold text-xs sm:text-sm truncate">
                 {title || 'Visualizador de Documento PDF'}
               </span>
+              {hasMultiple && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-black shrink-0 border border-emerald-400/30">
+                  {currentIndex + 1} de {galleryUrls.length}
+                </span>
+              )}
             </div>
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
+              {hasMultiple && (
+                <div className="flex items-center gap-1 mr-1">
+                  <button
+                    type="button"
+                    onClick={goPrev}
+                    className="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
+                    aria-label="Anexo anterior"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={goNext}
+                    className="p-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white cursor-pointer"
+                    aria-label="Próximo anexo"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
               <a
                 href={activeUrl}
                 download="documento.pdf"
@@ -108,6 +216,11 @@ export default function EvidencePreviewModal({
               title={title || 'Documento PDF'}
             />
           </div>
+          {hasMultiple && (
+            <div className="bg-slate-900 border-t border-slate-800 px-4 py-2 flex justify-center">
+              {renderThumbnailsBar()}
+            </div>
+          )}
         </div>
       </div>,
       document.body
@@ -182,7 +295,7 @@ export default function EvidencePreviewModal({
                   try {
                     const recovered = await onRecoverUrl(activeUrl);
                     if (recovered && recovered !== activeUrl) {
-                      setActiveUrl(cleanEvidenceUrl(recovered) || recovered);
+                      setRecoveredOverride(cleanEvidenceUrl(recovered) || recovered);
                       setRecovering(false);
                       return;
                     }
@@ -197,6 +310,32 @@ export default function EvidencePreviewModal({
             />
           )}
         </div>
+
+        {hasMultiple && (
+          <div className="mt-2 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={goPrev}
+              className="p-2 rounded-full bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer"
+              aria-label="Anexo anterior"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <span className="text-xs font-extrabold text-emerald-300 bg-slate-800 px-3 py-1 rounded-full border border-slate-700">
+              Anexo {currentIndex + 1} de {galleryUrls.length}
+            </span>
+            <button
+              type="button"
+              onClick={goNext}
+              className="p-2 rounded-full bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer"
+              aria-label="Próximo anexo"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {renderThumbnailsBar()}
 
         <div className="mt-3 flex flex-wrap items-center justify-between w-full px-2 gap-3">
           <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">

@@ -2,6 +2,86 @@ import { supabase } from './supabase';
 import { db } from './offlineDb';
 import { normalizePerguntaId } from '../constants/rtrsMapping';
 
+export const MAX_EVIDENCES_PER_CRITERION = 5;
+
+export interface EvidenceAttachment {
+  url: string;
+  uploaded_at?: string | null;
+  nome?: string | null;
+  mime_type?: string | null;
+}
+
+/**
+ * Extrai e normaliza a lista de evidências de uma linha de resposta/cache/journal,
+ * mantendo 100% de retrocompatibilidade com `evidencia_url` legado.
+ */
+export function extractEvidenceList(
+  input:
+    | {
+        evidencias?: any;
+        evidencia_url?: string | null;
+        evidencia?: string | null;
+        evidencia_uploaded_at?: string | null;
+        updated_at?: string | null;
+      }
+    | null
+    | undefined
+): EvidenceAttachment[] {
+  if (!input) return [];
+
+  const result: EvidenceAttachment[] = [];
+  const seen = new Set<string>();
+  const defaultDate = input.evidencia_uploaded_at || input.updated_at || null;
+
+  const pushUrl = (rawUrl?: string | null, extra?: Partial<EvidenceAttachment>) => {
+    const clean = cleanEvidenceUrl(rawUrl);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    result.push({
+      url: clean,
+      uploaded_at: extra?.uploaded_at ?? defaultDate,
+      ...(extra?.nome ? { nome: extra.nome } : {}),
+      ...(extra?.mime_type ? { mime_type: extra.mime_type } : {}),
+    });
+  };
+
+  if (Array.isArray(input.evidencias)) {
+    for (const item of input.evidencias) {
+      if (result.length >= MAX_EVIDENCES_PER_CRITERION) break;
+      if (typeof item === 'string') {
+        pushUrl(item);
+      } else if (item && typeof item === 'object') {
+        pushUrl(item.url || item.arquivo_url || item.evidencia_url, {
+          uploaded_at: item.uploaded_at || defaultDate,
+          nome: item.nome || item.file_name || null,
+          mime_type: item.mime_type || null,
+        });
+      }
+    }
+  }
+
+  if (result.length < MAX_EVIDENCES_PER_CRITERION) {
+    pushUrl(input.evidencia_url ?? input.evidencia ?? null);
+  }
+
+  return result.slice(0, MAX_EVIDENCES_PER_CRITERION);
+}
+
+export function extractEvidenceUrls(
+  input:
+    | {
+        evidencias?: any;
+        evidencia_url?: string | null;
+        evidencia?: string | null;
+        evidencia_uploaded_at?: string | null;
+        updated_at?: string | null;
+      }
+    | null
+    | undefined
+): string[] {
+  return extractEvidenceList(input).map((e) => e.url);
+}
+
 /**
  * Interface para parâmetros de resolução de evidência
  */

@@ -255,7 +255,7 @@ export async function buildAuditReportData(
     try {
       const { data: dbResp, error: rErr } = await supabase
         .from('respostas_auditoria')
-        .select('id, auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, updated_at')
+        .select('id, auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, evidencias, updated_at')
         .in('auditoria_id', auditIdsToQuery);
 
       if (!rErr && dbResp) {
@@ -312,7 +312,8 @@ export async function buildAuditReportData(
     }
 
     const observacao = cleanQuestionText(c.observacao || '');
-    const evidenciaUrl = c.evidencia || null;
+    const evidenciasUrls = c.evidencias && c.evidencias.length > 0 ? c.evidencias : (c.evidencia ? [c.evidencia] : []);
+    const evidenciaUrl = evidenciasUrls[0] || null;
 
     const item: CriterioReportItem = {
       id: c.id,
@@ -324,6 +325,7 @@ export async function buildAuditReportData(
       status,
       observacao,
       evidenciaUrl,
+      evidenciasUrls,
     };
 
     criterios.push(item);
@@ -336,6 +338,7 @@ export async function buildAuditReportData(
         prazo: prazoDesc,
         observacao: observacao || 'Sem anotações complementares registradas em campo.',
         evidenciaUrl,
+        evidenciasUrls,
       });
     }
   }

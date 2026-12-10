@@ -22,7 +22,7 @@ export type CriteriosFilterStatus =
 
 export interface AuditReadOnlyCriteriosListProps {
   allCriterios: PanoramaCriterioItem[];
-  onPreviewEvidence: (url: string) => void;
+  onPreviewEvidence: (urlOrUrls: string | string[], startIndex?: number, title?: string) => void;
   initialFilterStatus?: CriteriosFilterStatus;
 }
 
@@ -231,35 +231,65 @@ export default function AuditReadOnlyCriteriosList({
                   )}
                 </div>
 
-                {/* Coluna Direita: Evidência Anexada */}
+                {/* Coluna Direita: Evidência(s) Anexada(s) */}
                 <div className="w-full md:w-56 bg-slate-50/80 border-t md:border-t-0 md:border-l border-slate-200 flex flex-col items-center justify-center p-3 gap-2 shrink-0">
-                  {crit.evidencia ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onPreviewEvidence(crit.evidencia!)}
-                        className="w-full min-h-[38px] px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-[#1B7547] border border-emerald-300 rounded-xl text-xs font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        <Eye className="w-3.5 h-3.5 shrink-0" />
-                        <span>{isPdf ? 'Abrir PDF' : 'Ver Evidência'}</span>
-                      </button>
-                      <a
-                        href={crit.evidencia}
-                        target="_blank"
-                        rel="noreferrer"
-                        download
-                        className="w-full min-h-[34px] px-3 py-1 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-[11px] font-bold transition-all flex items-center justify-center gap-1.5"
-                      >
-                        <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        <span>Download</span>
-                      </a>
-                    </>
-                  ) : (
-                    <div className="w-full py-3 border border-dashed border-slate-300 rounded-xl flex flex-col items-center justify-center text-slate-400">
-                      <ImageIcon className="w-4 h-4 mb-1" />
-                      <span className="text-[11px] font-medium">Sem arquivo</span>
-                    </div>
-                  )}
+                  {(() => {
+                    const evUrls =
+                      crit.evidencias && crit.evidencias.length > 0
+                        ? crit.evidencias
+                        : crit.evidencia
+                        ? [crit.evidencia]
+                        : [];
+                    if (evUrls.length === 0) {
+                      return (
+                        <div className="w-full py-3 border border-dashed border-slate-300 rounded-xl flex flex-col items-center justify-center text-slate-400">
+                          <ImageIcon className="w-4 h-4 mb-1" />
+                          <span className="text-[11px] font-medium">Sem arquivo</span>
+                        </div>
+                      );
+                    }
+                    const primaryUrl = evUrls[0];
+                    const hasMultiple = evUrls.length > 1;
+                    return (
+                      <>
+                        {hasMultiple && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">
+                            {evUrls.length} anexos
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPreviewEvidence(
+                              evUrls,
+                              0,
+                              `Indicador ${crit.criterio} — Evidências`
+                            )
+                          }
+                          className="w-full min-h-[38px] px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-[#1B7547] border border-emerald-300 rounded-xl text-xs font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {hasMultiple
+                              ? `Ver ${evUrls.length} Evidências`
+                              : isPdf
+                              ? 'Abrir PDF'
+                              : 'Ver Evidência'}
+                          </span>
+                        </button>
+                        <a
+                          href={primaryUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          download
+                          className="w-full min-h-[34px] px-3 py-1 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-[11px] font-bold transition-all flex items-center justify-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span>{hasMultiple ? 'Baixar 1º Anexo' : 'Download'}</span>
+                        </a>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             );

@@ -34,6 +34,7 @@ export interface PanoramaCriterioItem {
   nao_se_aplica?: boolean | null;
   observacao?: string | null;
   evidencia?: string | null;
+  evidencias?: string[];
   ponderacao?: 'Imediata' | 'Curto Prazo' | 'Médio Prazo' | string;
 }
 

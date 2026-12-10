@@ -1,5 +1,6 @@
 import defaultAuditoriasJson from '../data/default_auditorias.json';
 import { normalizePerguntaId } from '../constants/rtrsMapping';
+import { extractEvidenceList, MAX_EVIDENCES_PER_CRITERION, type EvidenceAttachment } from './evidenceService';
 type OutboxListener = () => void;
 const outboxListeners: Set<OutboxListener> = new Set();
 
@@ -125,6 +126,16 @@ export interface CachedAuditoria {
   updated_at: string;
 }
 
+export interface PendingJournalAttachment {
+  id: string;
+  file_blob: Blob;
+  file_name: string;
+  mime_type: string;
+  storage_path: string;
+  preview_url?: string;
+  created_at: number;
+}
+
 export interface SyncJournalItem {
   id?: number;
   auditoria_id: string;
@@ -137,6 +148,9 @@ export interface SyncJournalItem {
   mime_type?: string;
   storage_path?: string;
   evidencia_url?: string | null;
+  evidencias?: EvidenceAttachment[];
+  pending_attachments?: PendingJournalAttachment[];
+  removed_urls?: string[];
   is_explicit_delete?: boolean;
   numero_criterio?: string;
   status: 'pending' | 'syncing' | 'failed';
@@ -154,6 +168,7 @@ export interface CachedResposta {
   nao_se_aplica?: boolean;
   observacoes: string;
   evidencia_url: string | null;
+  evidencias?: EvidenceAttachment[];
   numero_criterio?: string;
   created_at?: string;
   updated_at?: string;
@@ -1694,31 +1709,81 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
     }
 
     // 1. Obter resposta existente no cache local para preservar campos se não informados
-    const existingCached = await db.cached_respostas.get([item.auditoria_id, canonicalPerguntaId]);
+    const [existingCached, existingJournal] = await Promise.all([
+      db.cached_respostas.get([item.auditoria_id, canonicalPerguntaId]),
+      db.sync_journal
+        .where('[auditoria_id+pergunta_id]')
+        .equals([item.auditoria_id, canonicalPerguntaId])
+        .first()
+    ]);
 
     let finalEvidenciaUrl: string | null = null;
     let finalUploadedAt: string | null = null;
+    let finalEvidencias: EvidenceAttachment[] = [];
 
-    const isExplicitDel = !!(item.is_explicit_delete === true || item.evidencia_url === null);
+    const hasExplicitList = Array.isArray(item.evidencias);
+    const isExplicitDel = !!(
+      item.is_explicit_delete === true ||
+      item.evidencia_url === null ||
+      (hasExplicitList && item.evidencias!.length === 0 && (!item.pending_attachments || item.pending_attachments.length === 0))
+    );
 
-    if (!isExplicitDel && safeBlob) {
+    if (hasExplicitList) {
+      finalEvidencias = extractEvidenceList({
+        evidencias: item.evidencias,
+        evidencia_uploaded_at: nowIso,
+        updated_at: nowIso
+      });
+      finalEvidenciaUrl = finalEvidencias[0]?.url || null;
+      finalUploadedAt = finalEvidenciaUrl
+        ? (finalEvidencias[finalEvidencias.length - 1]?.uploaded_at || existingCached?.evidencia_uploaded_at || nowIso)
+        : null;
+    } else if (!isExplicitDel && safeBlob) {
       try {
         finalEvidenciaUrl = item.evidencia_url || URL.createObjectURL(safeBlob);
       } catch {
         finalEvidenciaUrl = item.evidencia_url || null;
       }
       finalUploadedAt = nowIso;
+      const existingList = extractEvidenceList(existingCached);
+      finalEvidencias = finalEvidenciaUrl
+        ? extractEvidenceList({
+            evidencias: [...existingList, { url: finalEvidenciaUrl, uploaded_at: nowIso, nome: item.file_name || null, mime_type: item.mime_type || null }],
+            updated_at: nowIso
+          })
+        : existingList;
+      finalEvidenciaUrl = finalEvidencias[0]?.url || finalEvidenciaUrl;
     } else if (isExplicitDel) {
-      // Exclusão de evidência solicitada explicitamente
       finalEvidenciaUrl = null;
       finalUploadedAt = null;
+      finalEvidencias = [];
     } else if (item.evidencia_url) {
-      finalEvidenciaUrl = item.evidencia_url;
+      finalEvidencias = extractEvidenceList({
+        evidencias: [...extractEvidenceList(existingCached), { url: item.evidencia_url, uploaded_at: nowIso }],
+        updated_at: nowIso
+      });
+      finalEvidenciaUrl = finalEvidencias[0]?.url || item.evidencia_url;
       finalUploadedAt = existingCached?.evidencia_uploaded_at || nowIso;
     } else {
-      // Preserva a evidência existente se o item não tiver nova foto nem intenção expressa de deleção
-      finalEvidenciaUrl = existingCached?.evidencia_url || null;
+      finalEvidencias = extractEvidenceList(existingCached);
+      finalEvidenciaUrl = finalEvidencias[0]?.url || existingCached?.evidencia_url || null;
       finalUploadedAt = existingCached?.evidencia_uploaded_at || (finalEvidenciaUrl ? nowIso : null);
+    }
+
+    const mergedRemovedUrls = Array.from(
+      new Set([...(existingJournal?.removed_urls || []), ...(item.removed_urls || [])])
+    ).filter((u) => !finalEvidencias.some((ev) => ev.url === u));
+
+    let nextPendingAttachments: PendingJournalAttachment[] = [];
+    if (isExplicitDel) {
+      nextPendingAttachments = [];
+    } else if (item.pending_attachments !== undefined) {
+      const existingMap = new Map<string, PendingJournalAttachment>();
+      (existingJournal?.pending_attachments || []).forEach((pa) => existingMap.set(pa.id, pa));
+      item.pending_attachments.forEach((pa) => existingMap.set(pa.id, pa));
+      nextPendingAttachments = Array.from(existingMap.values()).slice(0, MAX_EVIDENCES_PER_CRITERION);
+    } else {
+      nextPendingAttachments = existingJournal?.pending_attachments || [];
     }
 
     const safeNaoSeAplica = item.nao_se_aplica !== undefined ? item.nao_se_aplica : (existingCached?.nao_se_aplica || false);
@@ -1731,6 +1796,7 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
       nao_se_aplica: safeNaoSeAplica,
       observacoes: item.observacoes !== undefined ? item.observacoes : (existingCached?.observacoes || ''),
       evidencia_url: finalEvidenciaUrl,
+      evidencias: finalEvidencias,
       numero_criterio: item.numero_criterio || existingCached?.numero_criterio,
       updated_at: nowIso,
       evidencia_uploaded_at: finalUploadedAt,
@@ -1738,13 +1804,8 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
     });
 
     // 3. Upsert Estrito e Idempotente em db.sync_journal via busca no índice composto
-    const existingJournal = await db.sync_journal
-      .where('[auditoria_id+pergunta_id]')
-      .equals([item.auditoria_id, canonicalPerguntaId])
-      .first();
-
     const journalEntry: SyncJournalItem = {
-      id: existingJournal?.id, // Preserva ID numérico se já existir
+      id: existingJournal?.id,
       auditoria_id: item.auditoria_id,
       pergunta_id: canonicalPerguntaId,
       conforme: safeConforme,
@@ -1755,6 +1816,9 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
       mime_type: isExplicitDel ? undefined : (item.mime_type || existingJournal?.mime_type),
       storage_path: isExplicitDel ? undefined : (item.storage_path || existingJournal?.storage_path),
       evidencia_url: finalEvidenciaUrl,
+      evidencias: finalEvidencias,
+      pending_attachments: nextPendingAttachments,
+      removed_urls: mergedRemovedUrls,
       is_explicit_delete: isExplicitDel,
       numero_criterio: item.numero_criterio || existingCached?.numero_criterio,
       status: item.status || 'pending',
@@ -1767,6 +1831,81 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
   });
 
   notifyOutboxChange();
+}
+
+/**
+ * Remove apenas 1 anexo específico de um critério localmente (preservando os demais).
+ * Se não restar nenhum anexo, marca is_explicit_delete: true.
+ */
+export async function removeSingleEvidenceLocally(
+  auditoriaId: string,
+  perguntaId: string,
+  targetUrl: string
+): Promise<EvidenceAttachment[]> {
+  const canonicalPerguntaId = normalizePerguntaId(perguntaId);
+  const nowIso = new Date().toISOString();
+  let remaining: EvidenceAttachment[] = [];
+
+  await db.transaction('rw', [db.cached_respostas, db.sync_journal], async () => {
+    const [existingCached, existingJournal] = await Promise.all([
+      db.cached_respostas.get([auditoriaId, canonicalPerguntaId]),
+      db.sync_journal
+        .where('[auditoria_id+pergunta_id]')
+        .equals([auditoriaId, canonicalPerguntaId])
+        .first()
+    ]);
+
+    const currentList = extractEvidenceList(existingCached || existingJournal);
+    remaining = currentList.filter((ev) => ev.url !== targetUrl);
+    const nextFirstUrl = remaining[0]?.url || null;
+    const isNowEmpty = remaining.length === 0;
+
+    if (existingCached) {
+      await db.cached_respostas.put({
+        ...existingCached,
+        evidencia_url: nextFirstUrl,
+        evidencias: remaining,
+        evidencia_uploaded_at: isNowEmpty ? null : (existingCached.evidencia_uploaded_at || nowIso),
+        data_envio: isNowEmpty ? null : (existingCached.data_envio || nowIso),
+        updated_at: nowIso
+      });
+    }
+
+    const nextPendingAttachments = (existingJournal?.pending_attachments || []).filter(
+      (pa) => pa.preview_url !== targetUrl
+    );
+    const nextRemovedUrls = targetUrl.startsWith('http')
+      ? Array.from(new Set([...(existingJournal?.removed_urls || []), targetUrl]))
+      : existingJournal?.removed_urls || [];
+
+    const clearLegacyBlob = Boolean(existingJournal?.evidencia_url === targetUrl);
+
+    await db.sync_journal.put({
+      id: existingJournal?.id,
+      auditoria_id: auditoriaId,
+      pergunta_id: canonicalPerguntaId,
+      conforme: existingJournal?.conforme ?? existingCached?.conforme ?? false,
+      nao_se_aplica: existingJournal?.nao_se_aplica ?? existingCached?.nao_se_aplica ?? false,
+      observacoes: existingJournal?.observacoes ?? existingCached?.observacoes ?? '',
+      file_blob: isNowEmpty || clearLegacyBlob ? undefined : existingJournal?.file_blob,
+      file_name: isNowEmpty || clearLegacyBlob ? undefined : existingJournal?.file_name,
+      mime_type: isNowEmpty || clearLegacyBlob ? undefined : existingJournal?.mime_type,
+      storage_path: isNowEmpty || clearLegacyBlob ? undefined : existingJournal?.storage_path,
+      evidencia_url: nextFirstUrl,
+      evidencias: remaining,
+      pending_attachments: nextPendingAttachments,
+      removed_urls: nextRemovedUrls,
+      is_explicit_delete: isNowEmpty,
+      numero_criterio: existingJournal?.numero_criterio || existingCached?.numero_criterio,
+      status: 'pending',
+      created_at: existingJournal?.created_at || Date.now(),
+      updated_at: nowIso,
+      attempts: 0
+    });
+  });
+
+  notifyOutboxChange();
+  return remaining;
 }
 
 /**

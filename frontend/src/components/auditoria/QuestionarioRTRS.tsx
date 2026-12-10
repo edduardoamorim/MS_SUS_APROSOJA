@@ -10,9 +10,9 @@ import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
 import { useSync } from '../../context/SyncContext';
 import { syncEngine } from '../../services/syncEngine';
-import { recordAuditChange, bulkRecordAuditChanges, removeJournalItem, generateUUID, notifyOutboxChange, enqueueMutation, bulkEnqueueMutations, enqueueFile, removeEvidenceLocally, db, updateCachedAuditoria, getCachedReadData, cacheReadData, getAllCachedPerguntas, bulkSavePerguntas, getCachedRespostasByAuditoria, bulkSaveRespostas, type CachedPergunta } from '../../lib/offlineDb';
+import { recordAuditChange, bulkRecordAuditChanges, removeJournalItem, removeSingleEvidenceLocally, generateUUID, notifyOutboxChange, enqueueMutation, bulkEnqueueMutations, enqueueFile, removeEvidenceLocally, db, updateCachedAuditoria, getCachedReadData, cacheReadData, getAllCachedPerguntas, bulkSavePerguntas, getCachedRespostasByAuditoria, bulkSaveRespostas, type CachedPergunta, type PendingJournalAttachment } from '../../lib/offlineDb';
 import { seedDefaultRTRSQuestions } from '../../services/precacheService';
-import { cleanEvidenceUrl, resolveEvidenceUrlAsync, isPdfEvidence } from '../../lib/evidenceService';
+import { cleanEvidenceUrl, resolveEvidenceUrlAsync, isPdfEvidence, extractEvidenceList, MAX_EVIDENCES_PER_CRITERION, type EvidenceAttachment } from '../../lib/evidenceService';
 import { resolveMunicipioFromCarOrName } from '../../lib/geoUtils';
 import { resolveFarmEtapa, persistFarmEtapa } from '../../lib/etapaUtils';
 
@@ -46,6 +46,7 @@ interface RespostaItem {
   nao_se_aplica?: boolean;
   observacao: string;
   evidenciaUrl: string | null;
+  evidencias?: EvidenceAttachment[];
   evidencia_uploaded_at?: string | null;
   numero_criterio?: string;
   data_envio?: string | null;
@@ -94,6 +95,7 @@ export default function QuestionarioRTRS({
   const [expandedOrientacoes, setExpandedOrientacoes] = useState<Record<string, boolean>>({});
   const [fotoAmpliada, setFotoAmpliada] = useState<string | null>(null);
   const [pdfAmpliado, setPdfAmpliado] = useState<string | null>(null);
+  const [galleryPreview, setGalleryPreview] = useState<{ urls: string[]; index: number; title?: string } | null>(null);
   const [activeModalPerguntaId, setActiveModalPerguntaId] = useState<string | null>(null);
   const [producerOnboarding, setProducerOnboarding] = useState<any>(null);
 
@@ -364,18 +366,20 @@ export default function QuestionarioRTRS({
           if (cachedResps && cachedResps.length > 0) {
             cachedResps.forEach(r => {
               const canonR = normalizePerguntaId(r.pergunta_id);
+              const evList = extractEvidenceList(r);
               loadedFromCache[canonR] = {
                 conforme: r.conforme,
                 nao_se_aplica: !!r.nao_se_aplica,
                 observacao: r.observacoes || '',
-                evidenciaUrl: r.evidencia_url || null,
+                evidenciaUrl: evList[0]?.url || r.evidencia_url || null,
+                evidencias: evList,
                 numero_criterio: r.numero_criterio,
                 updated_at: r.updated_at
               };
             });
           }
 
-          // Mescla com pendências do sync_journal (recria URL a partir do file_blob se necessário)
+          // Mescla com pendências do sync_journal (recria URL a partir do file_blob ou pending_attachments)
           if (journalItems && journalItems.length > 0) {
             journalItems.forEach(j => {
               let evUrl = cleanEvidenceUrl(j.evidencia_url);
@@ -384,12 +388,37 @@ export default function QuestionarioRTRS({
                   evUrl = URL.createObjectURL(j.file_blob);
                 } catch {}
               }
+              const evList = extractEvidenceList({
+                evidencias: j.evidencias,
+                evidencia_url: evUrl,
+                updated_at: j.updated_at
+              });
+              if (j.pending_attachments && j.pending_attachments.length > 0) {
+                j.pending_attachments.forEach((pa) => {
+                  if (evList.length >= MAX_EVIDENCES_PER_CRITERION) return;
+                  let paUrl = cleanEvidenceUrl(pa.preview_url);
+                  if ((!paUrl || paUrl.startsWith('blob:')) && pa.file_blob) {
+                    try {
+                      paUrl = URL.createObjectURL(pa.file_blob);
+                    } catch {}
+                  }
+                  if (paUrl && !evList.some((e) => e.url === paUrl)) {
+                    evList.push({
+                      url: paUrl,
+                      uploaded_at: j.updated_at,
+                      nome: pa.file_name,
+                      mime_type: pa.mime_type
+                    });
+                  }
+                });
+              }
               const canonId = normalizePerguntaId(j.pergunta_id);
               const entry = {
                 conforme: j.conforme,
                 nao_se_aplica: !!j.nao_se_aplica,
                 observacao: j.observacoes || '',
-                evidenciaUrl: evUrl || null,
+                evidenciaUrl: evList[0]?.url || evUrl || null,
+                evidencias: evList,
                 numero_criterio: j.numero_criterio,
                 updated_at: j.updated_at
               };
@@ -600,6 +629,7 @@ export default function QuestionarioRTRS({
                 nao_se_aplica,
                 observacoes,
                 evidencia_url,
+                evidencias,
                 evidencia_uploaded_at,
                 updated_at,
                 perguntas_rtrs (
@@ -622,6 +652,7 @@ export default function QuestionarioRTRS({
                     nao_se_aplica,
                     observacoes,
                     evidencia_url,
+                    evidencias,
                     evidencia_uploaded_at,
                     updated_at,
                     auditoria_id,
@@ -744,14 +775,24 @@ export default function QuestionarioRTRS({
                 }
 
                 const localExisting = localCachedMap.get(canonR);
-                const localEvUploadedAt = evUrl ? ((r as any).evidencia_uploaded_at || localExisting?.evidencia_uploaded_at || r.updated_at || null) : null;
-                const localDataEnvio = evUrl ? ((r as any).data_envio || localExisting?.data_envio || localEvUploadedAt || null) : null;
+                const serverEvList = (locallyDeletedEvidencias.has(canonR) || tombstoned)
+                  ? []
+                  : extractEvidenceList({
+                      evidencias: (r as any).evidencias,
+                      evidencia_url: evUrl,
+                      evidencia_uploaded_at: (r as any).evidencia_uploaded_at || r.updated_at,
+                      updated_at: r.updated_at
+                    });
+                const resolvedPrimaryUrl = serverEvList[0]?.url || evUrl || null;
+                const localEvUploadedAt = resolvedPrimaryUrl ? ((r as any).evidencia_uploaded_at || localExisting?.evidencia_uploaded_at || r.updated_at || null) : null;
+                const localDataEnvio = resolvedPrimaryUrl ? ((r as any).data_envio || localExisting?.data_envio || localEvUploadedAt || null) : null;
 
                 loadedRespostas[canonR] = {
                   conforme: r.conforme,
                   nao_se_aplica: !!(r as any).nao_se_aplica,
                   observacao: rawObs,
-                  evidenciaUrl: evUrl,
+                  evidenciaUrl: resolvedPrimaryUrl,
+                  evidencias: serverEvList,
                   numero_criterio: numCrit,
                   evidencia_uploaded_at: localEvUploadedAt,
                   data_envio: localDataEnvio
@@ -763,7 +804,8 @@ export default function QuestionarioRTRS({
                   conforme: r.conforme,
                   nao_se_aplica: !!(r as any).nao_se_aplica,
                   observacoes: rawObs,
-                  evidencia_url: evUrl,
+                  evidencia_url: resolvedPrimaryUrl,
+                  evidencias: serverEvList,
                   numero_criterio: numCrit,
                   updated_at: new Date().toISOString(),
                   evidencia_uploaded_at: localEvUploadedAt,
@@ -1255,11 +1297,28 @@ export default function QuestionarioRTRS({
     persistRespostaTransactional(id, { observacao });
   };
 
-  const handleOpenEvidencia = (url?: string | null, perguntaId?: string) => {
-    if (!url || !url.trim()) return;
+  const handleOpenEvidencia = (url?: string | null, perguntaId?: string, allUrls?: string[], startIndex = 0) => {
+    const clean = url ? cleanEvidenceUrl(url) : null;
+    const validGallery = (allUrls && allUrls.length > 0 ? allUrls : clean ? [clean] : [])
+      .map((u) => cleanEvidenceUrl(u))
+      .filter((u): u is string => Boolean(u));
+
+    if (validGallery.length === 0) return;
     setActiveModalPerguntaId(perguntaId || null);
 
-    const clean = cleanEvidenceUrl(url);
+    if (validGallery.length > 1 || (clean && validGallery.length > 0)) {
+      const idx = clean ? Math.max(0, validGallery.indexOf(clean)) : startIndex;
+      const perguntaObj = perguntaId
+        ? perguntas.find((p) => p.id === perguntaId || normalizePerguntaId(p.id) === normalizePerguntaId(perguntaId))
+        : undefined;
+      setGalleryPreview({
+        urls: validGallery,
+        index: idx >= 0 ? idx : startIndex,
+        title: perguntaObj ? `Critério ${perguntaObj.numero_criterio} — Evidências` : undefined
+      });
+      return;
+    }
+
     if (!clean) return;
 
     if (isPdfEvidence(clean)) {
@@ -1267,10 +1326,8 @@ export default function QuestionarioRTRS({
       return;
     }
 
-    // Abre imediatamente para feedback instantâneo da UI
     setFotoAmpliada(clean);
 
-    // Dispara resolução inteligente assíncrona em background para garantir integridade
     const targetAuditId = currentAuditoriaId || auditoriaId;
     if (targetAuditId && perguntaId) {
       resolveEvidenceUrlAsync({
@@ -1357,88 +1414,140 @@ export default function QuestionarioRTRS({
     }
   };
 
-  const handleUploadEvidencia = async (id: string, file: File) => {
+  const handleUploadEvidencia = async (id: string, filesInput: File | FileList | File[]) => {
+    const rawFiles: File[] =
+      filesInput instanceof File
+        ? [filesInput]
+        : Array.from(filesInput || []);
+
+    if (rawFiles.length === 0) return;
+
+    const canonicalId = normalizePerguntaId(id);
+    const currentAnsSnapshot =
+      respostasRef.current[canonicalId] ||
+      respostasRef.current[id] ||
+      respostas[canonicalId] ||
+      respostas[id] ||
+      {};
+    const existingList = extractEvidenceList({
+      evidencias: currentAnsSnapshot.evidencias,
+      evidencia_url: currentAnsSnapshot.evidenciaUrl
+    });
+
+    const availableSlots = MAX_EVIDENCES_PER_CRITERION - existingList.length;
+    if (availableSlots <= 0) {
+      warning(`Limite máximo de ${MAX_EVIDENCES_PER_CRITERION} anexos por critério atingido. Remova um anexo para adicionar outro.`);
+      return;
+    }
+
+    let filesToProcess = rawFiles.filter((f) => f && f.size > 0);
+    if (filesToProcess.length === 0) {
+      error('O arquivo selecionado está vazio ou corrompido (0 bytes).');
+      return;
+    }
+    if (filesToProcess.length > availableSlots) {
+      warning(`Limite de ${MAX_EVIDENCES_PER_CRITERION} anexos por critério. Serão adicionados apenas os ${availableSlots} primeiros arquivo(s).`);
+      filesToProcess = filesToProcess.slice(0, availableSlots);
+    }
+
     setCameraLoadingId(id);
     try {
-      // Blindagem estrita contra Blobs vazios (0 bytes)
-      if (!file || file.size === 0) {
-        console.warn('[QuestionarioRTRS] Tentativa de anexo com arquivo vazio (0 bytes). Abortando.');
-        error('A foto capturada está vazia ou corrompida (0 bytes). Por favor, capture a foto novamente.');
-        setCameraLoadingId(null);
-        return;
-      }
-
-      // 0. BLINDAGEM iOS SAFARI / WEBKIT:
-      // Copia os bytes para um ArrayBuffer em memória IMEDIATAMENTE, antes de qualquer await externo ou limpeza de input,
-      // impedindo que o WebKit invalide o ponteiro temporário do arquivo da câmera/galeria.
-      let rawMemoryBlob: Blob | null = null;
-      try {
-        const buf = await file.arrayBuffer();
-        if (buf && buf.byteLength > 0) {
-          rawMemoryBlob = new Blob([buf], { type: file.type || 'image/jpeg' });
-        }
-      } catch (bufErr) {
-        console.warn('[QuestionarioRTRS] Aviso ao clonar ArrayBuffer imediato do arquivo:', bufErr);
-      }
-
-      const canonicalId = normalizePerguntaId(id);
       const uploadStartedAt = Date.now();
       clearEvidenceDeleted(canonicalId);
       lastMutationAtRef.current[canonicalId] = uploadStartedAt;
       if (canonicalId !== id) {
         lastMutationAtRef.current[id] = uploadStartedAt;
       }
+
       const nowIso = new Date().toISOString();
-      const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const isImageFile = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'].includes(rawExt);
-
-      // 1. Gera preview comprimido (DataURL) em memória para fotos ou DataURL para PDF
-      let previewUrl = '';
-      if (isImageFile || file.type === 'application/pdf' || rawExt === 'pdf') {
-        previewUrl = await compressImageForFallback(file);
-      }
-      if (!previewUrl) {
-        previewUrl = URL.createObjectURL(rawMemoryBlob || file);
-      }
-
-      // Para imagens (especialmente fotos pesadas de celular ou HEIC/HEIF do iPhone),
-      // converte o previewUrl (JPEG otimizado 1280px) em um Blob em memória leve e 100% compatível!
-      let safeUploadBlob: Blob = rawMemoryBlob || file;
-      let finalExt = rawExt === 'jpeg' || rawExt === 'heic' || rawExt === 'heif' ? 'jpg' : (rawExt || 'jpg');
-      let finalMime = file.type && file.type !== 'text/plain'
-        ? file.type
-        : (finalExt === 'png' ? 'image/png' : finalExt === 'pdf' ? 'application/pdf' : finalExt === 'webp' ? 'image/webp' : 'image/jpeg');
-
-      if (isImageFile && previewUrl.startsWith('data:image/jpeg')) {
-        const compressedBlob = dataUrlToMemoryBlob(previewUrl, 'image/jpeg');
-        if (compressedBlob && compressedBlob.size > 0) {
-          safeUploadBlob = compressedBlob;
-          finalExt = 'jpg';
-          finalMime = 'image/jpeg';
-        }
-      } else if (previewUrl.startsWith('data:') && !rawMemoryBlob) {
-        const fallbackBlob = dataUrlToMemoryBlob(previewUrl, finalMime);
-        if (fallbackBlob && fallbackBlob.size > 0) {
-          safeUploadBlob = fallbackBlob;
-        }
-      }
-
       const activeId = await getOrCreateRealAuditoriaId();
       const auditIdToUse = activeId || currentAuditoriaId || auditoriaId;
-      const fileName = `evidencia_${auditIdToUse || 'temp'}_${canonicalId}_${Date.now()}.${finalExt}`;
-      const filePath = `${fileName}`;
+      const numCrit = perguntas.find(p => p.id === canonicalId || p.id === id)?.numero_criterio || '';
 
-      const currentAns = respostasRef.current[canonicalId] || respostasRef.current[id] || respostas[canonicalId] || respostas[id] || {};
+      const preparedItems: Array<{
+        attachmentId: string;
+        safeUploadBlob: Blob;
+        fileName: string;
+        filePath: string;
+        finalMime: string;
+        previewUrl: string;
+      }> = [];
+
+      for (let idx = 0; idx < filesToProcess.length; idx++) {
+        const file = filesToProcess[idx];
+        let rawMemoryBlob: Blob | null = null;
+        try {
+          const buf = await file.arrayBuffer();
+          if (buf && buf.byteLength > 0) {
+            rawMemoryBlob = new Blob([buf], { type: file.type || 'image/jpeg' });
+          }
+        } catch {}
+
+        const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const isImageFile = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'].includes(rawExt);
+
+        let previewUrl = '';
+        if (isImageFile || file.type === 'application/pdf' || rawExt === 'pdf') {
+          previewUrl = await compressImageForFallback(file);
+        }
+        if (!previewUrl) {
+          previewUrl = URL.createObjectURL(rawMemoryBlob || file);
+        }
+
+        let safeUploadBlob: Blob = rawMemoryBlob || file;
+        let finalExt = rawExt === 'jpeg' || rawExt === 'heic' || rawExt === 'heif' ? 'jpg' : (rawExt || 'jpg');
+        let finalMime = file.type && file.type !== 'text/plain'
+          ? file.type
+          : (finalExt === 'png' ? 'image/png' : finalExt === 'pdf' ? 'application/pdf' : finalExt === 'webp' ? 'image/webp' : 'image/jpeg');
+
+        if (isImageFile && previewUrl.startsWith('data:image/jpeg')) {
+          const compressedBlob = dataUrlToMemoryBlob(previewUrl, 'image/jpeg');
+          if (compressedBlob && compressedBlob.size > 0) {
+            safeUploadBlob = compressedBlob;
+            finalExt = 'jpg';
+            finalMime = 'image/jpeg';
+          }
+        } else if (previewUrl.startsWith('data:') && !rawMemoryBlob) {
+          const fallbackBlob = dataUrlToMemoryBlob(previewUrl, finalMime);
+          if (fallbackBlob && fallbackBlob.size > 0) {
+            safeUploadBlob = fallbackBlob;
+          }
+        }
+
+        const fileName = `evidencia_${auditIdToUse || 'temp'}_${canonicalId}_${Date.now()}_${idx}.${finalExt}`;
+        preparedItems.push({
+          attachmentId: generateUUID(),
+          safeUploadBlob,
+          fileName,
+          filePath: fileName,
+          finalMime,
+          previewUrl
+        });
+      }
+
+      const newPreviewAttachments: EvidenceAttachment[] = preparedItems.map((pi) => ({
+        url: pi.previewUrl,
+        uploaded_at: nowIso,
+        nome: pi.fileName,
+        mime_type: pi.finalMime
+      }));
+
+      const combinedPreviewList = extractEvidenceList({
+        evidencias: [...existingList, ...newPreviewAttachments],
+        updated_at: nowIso
+      });
+
+      const currentAns = respostasRef.current[canonicalId] || respostasRef.current[id] || currentAnsSnapshot;
       const safeConforme = currentAns.conforme ?? false;
       const safeNaoSeAplica = currentAns.nao_se_aplica ?? false;
       const safeObservacoes = currentAns.observacao || '';
-      const numCrit = perguntas.find(p => p.id === canonicalId || p.id === id)?.numero_criterio || '';
 
       const updatedItem: RespostaItem = {
         ...currentAns,
         conforme: safeConforme,
         nao_se_aplica: safeNaoSeAplica,
-        evidenciaUrl: previewUrl,
+        evidenciaUrl: combinedPreviewList[0]?.url || preparedItems[0].previewUrl,
+        evidencias: combinedPreviewList,
         numero_criterio: numCrit,
         evidencia_uploaded_at: nowIso,
         updated_at: nowIso
@@ -1450,7 +1559,6 @@ export default function QuestionarioRTRS({
         ...(canonicalId !== id ? { [id]: updatedItem } : {})
       };
 
-      // 2. Atualização instantânea da UI
       setRespostas(prev => {
         const next = {
           ...prev,
@@ -1464,19 +1572,30 @@ export default function QuestionarioRTRS({
 
       const deviceOnlineNow = typeof navigator !== 'undefined' ? navigator.onLine : isOnline;
 
-      // 3. Gravação Atômica no Unified WAL (recordAuditChange) com Blob 100% em memória + DataURL de segurança
       if (auditIdToUse) {
+        const pendingAttachmentsPayload: PendingJournalAttachment[] = preparedItems.map((pi) => ({
+          id: pi.attachmentId,
+          file_blob: pi.safeUploadBlob,
+          file_name: pi.fileName,
+          mime_type: pi.finalMime,
+          storage_path: pi.filePath,
+          preview_url: pi.previewUrl,
+          created_at: Date.now()
+        }));
+
         await recordAuditChange({
           auditoria_id: auditIdToUse,
           pergunta_id: canonicalId,
           conforme: safeConforme,
           nao_se_aplica: safeNaoSeAplica,
           observacoes: safeObservacoes,
-          file_blob: safeUploadBlob,
-          file_name: fileName,
-          mime_type: finalMime,
-          storage_path: filePath,
-          evidencia_url: previewUrl,
+          file_blob: preparedItems[0].safeUploadBlob,
+          file_name: preparedItems[0].fileName,
+          mime_type: preparedItems[0].finalMime,
+          storage_path: preparedItems[0].filePath,
+          evidencia_url: combinedPreviewList[0]?.url || preparedItems[0].previewUrl,
+          evidencias: combinedPreviewList,
+          pending_attachments: pendingAttachmentsPayload,
           numero_criterio: numCrit,
           status: deviceOnlineNow ? 'syncing' : 'pending',
           created_at: Date.now(),
@@ -1486,7 +1605,6 @@ export default function QuestionarioRTRS({
         touchAuditoriaTimestamp(auditIdToUse, nowIso);
       }
 
-      // 4. Dispara evento de evidência anexada para atualização instantânea da aba Histórico de Documentação
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', {
           detail: { perguntaId: canonicalId, auditoriaId: auditIdToUse, timestamp: nowIso }
@@ -1495,57 +1613,66 @@ export default function QuestionarioRTRS({
       }
 
       if (deviceOnlineNow && auditIdToUse && !auditIdToUse.startsWith('mock-') && !auditIdToUse.startsWith('assigned-pend-')) {
-        // 5. FAST-PATH ONLINE DIRETO E BLINDADO:
-        // Envia imediatamente ao Storage + faz upsert em respostas_auditoria no mesmo fluxo.
-        // Se houver oscilação de rede no meio do caminho, o item já está salvo no sync_journal e o SyncEngine assume!
         let directSuccess = false;
         let cancelledByUserDelete = false;
         try {
-          let finalRemoteUrl = '';
-          const upRes = await supabase.storage
-            .from('evidencias')
-            .upload(filePath, safeUploadBlob, {
-              cacheControl: '3600',
-              upsert: true,
-              contentType: finalMime
-            });
+          const uploadedMap = new Map<string, EvidenceAttachment>();
 
-          if (!upRes.error) {
-            const { data: pubData } = supabase.storage.from('evidencias').getPublicUrl(filePath);
-            finalRemoteUrl = pubData?.publicUrl || '';
-          } else {
-            const secRes = await supabase.storage
-              .from('documentos-e-midias')
-              .upload(filePath, safeUploadBlob, {
+          for (const pi of preparedItems) {
+            let finalRemoteUrl = '';
+            const upRes = await supabase.storage
+              .from('evidencias')
+              .upload(pi.filePath, pi.safeUploadBlob, {
                 cacheControl: '3600',
                 upsert: true,
-                contentType: finalMime
+                contentType: pi.finalMime
               });
-            if (!secRes.error) {
-              const { data: secPub } = supabase.storage.from('documentos-e-midias').getPublicUrl(filePath);
-              finalRemoteUrl = secPub?.publicUrl || '';
+
+            if (!upRes.error) {
+              const { data: pubData } = supabase.storage.from('evidencias').getPublicUrl(pi.filePath);
+              finalRemoteUrl = pubData?.publicUrl || '';
+            } else {
+              const secRes = await supabase.storage
+                .from('documentos-e-midias')
+                .upload(pi.filePath, pi.safeUploadBlob, {
+                  cacheControl: '3600',
+                  upsert: true,
+                  contentType: pi.finalMime
+                });
+              if (!secRes.error) {
+                const { data: secPub } = supabase.storage.from('documentos-e-midias').getPublicUrl(pi.filePath);
+                finalRemoteUrl = secPub?.publicUrl || '';
+              }
+            }
+
+            if (!finalRemoteUrl && pi.previewUrl.startsWith('data:')) {
+              finalRemoteUrl = pi.previewUrl;
+            }
+
+            if (finalRemoteUrl) {
+              uploadedMap.set(pi.previewUrl, {
+                url: finalRemoteUrl,
+                uploaded_at: nowIso,
+                nome: pi.fileName,
+                mime_type: pi.finalMime
+              });
             }
           }
 
-          if (!finalRemoteUrl && previewUrl.startsWith('data:')) {
-            finalRemoteUrl = previewUrl;
-          }
-
-          // Verifica se o usuário clicou em remover enquanto o upload estava em trânsito
           if (
             isEvidenceTombstoned(canonicalId) ||
             (respostasRef.current[canonicalId]?.evidenciaUrl === null &&
               (lastMutationAtRef.current[canonicalId] || 0) > uploadStartedAt)
           ) {
             cancelledByUserDelete = true;
+            const paths = preparedItems.map((pi) => pi.filePath);
             await Promise.all([
-              supabase.storage.from('evidencias').remove([filePath]),
-              supabase.storage.from('documentos-e-midias').remove([filePath])
+              supabase.storage.from('evidencias').remove(paths),
+              supabase.storage.from('documentos-e-midias').remove(paths)
             ]).catch(() => {});
           }
 
-          if (finalRemoteUrl && !cancelledByUserDelete) {
-            // Consulta o estado fresco atualizado no momento exato do upsert para eliminar condição de corrida
+          if (uploadedMap.size === preparedItems.length && !cancelledByUserDelete) {
             const freshCached = await db.cached_respostas.get([auditIdToUse, canonicalId]);
             const freshState = respostasRef.current[canonicalId] || respostasRef.current[id] || {};
 
@@ -1561,13 +1688,29 @@ export default function QuestionarioRTRS({
               ? freshCached.observacoes
               : (freshState.observacao || safeObservacoes);
 
+            const baseList = extractEvidenceList({
+              evidencias: freshState.evidencias || freshCached?.evidencias || existingList,
+              evidencia_url: freshState.evidenciaUrl || freshCached?.evidencia_url
+            });
+
+            const finalRemoteList = extractEvidenceList({
+              evidencias: baseList.map((ev) => uploadedMap.get(ev.url) || ev),
+              updated_at: nowIso
+            });
+
+            if (finalRemoteList.length === 0) {
+              uploadedMap.forEach((v) => finalRemoteList.push(v));
+            }
+
+            const primaryUrl = finalRemoteList[0]?.url || null;
             const payload = {
               auditoria_id: auditIdToUse,
               pergunta_id: canonicalId,
               conforme: freshConforme,
               nao_se_aplica: freshNaoSeAplica,
               observacoes: freshObservacoes,
-              evidencia_url: finalRemoteUrl,
+              evidencia_url: primaryUrl,
+              evidencias: finalRemoteList,
               updated_at: nowIso
             };
 
@@ -1575,7 +1718,6 @@ export default function QuestionarioRTRS({
               .from('respostas_auditoria')
               .upsert(payload, { onConflict: 'auditoria_id,pergunta_id' });
 
-            // Se a auditoria pai ainda não existia no banco remoto (FK 23503), cria e repete o upsert!
             if (dbErr && ((dbErr as any).code === '23503' || dbErr.message?.includes('auditoria_id'))) {
               const cachedAud = await db.cached_auditorias.get(auditIdToUse);
               const targetPropId = propriedadeId || cachedAud?.propriedade_id;
@@ -1604,17 +1746,16 @@ export default function QuestionarioRTRS({
                 cancelledByUserDelete = true;
               } else {
                 directSuccess = true;
-                // Atualiza updated_at da auditoria remota
                 supabase.from('auditorias').update({ updated_at: nowIso }).eq('id', auditIdToUse).then(() => {});
 
-                // Atualiza cache local com a URL pública definitiva e remove do sync_journal para zerar a fila imediatamente!
                 await db.cached_respostas.put({
                   auditoria_id: auditIdToUse,
                   pergunta_id: canonicalId,
                   conforme: freshConforme,
                   nao_se_aplica: freshNaoSeAplica,
                   observacoes: freshObservacoes,
-                  evidencia_url: finalRemoteUrl,
+                  evidencia_url: primaryUrl,
+                  evidencias: finalRemoteList,
                   numero_criterio: numCrit,
                   updated_at: nowIso,
                   evidencia_uploaded_at: nowIso,
@@ -1635,7 +1776,8 @@ export default function QuestionarioRTRS({
                       conforme: freshConforme,
                       nao_se_aplica: freshNaoSeAplica,
                       observacao: freshObservacoes,
-                      evidenciaUrl: finalRemoteUrl,
+                      evidenciaUrl: primaryUrl,
+                      evidencias: finalRemoteList,
                       evidencia_uploaded_at: nowIso,
                       updated_at: nowIso
                     }
@@ -1647,13 +1789,13 @@ export default function QuestionarioRTRS({
 
                 if (typeof window !== 'undefined') {
                   window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', {
-                    detail: { perguntaId: canonicalId, auditoriaId: auditIdToUse, timestamp: nowIso, url: finalRemoteUrl }
+                    detail: { perguntaId: canonicalId, auditoriaId: auditIdToUse, timestamp: nowIso, url: primaryUrl }
                   }));
                   window.dispatchEvent(new CustomEvent('ms:audit-updated', {
                     detail: { auditoriaId: auditIdToUse }
                   }));
                   window.dispatchEvent(new CustomEvent('ms:sync-complete', {
-                    detail: { drainedCount: 1, errorCount: 0 }
+                    detail: { drainedCount: preparedItems.length, errorCount: 0 }
                   }));
                 }
               }
@@ -1664,7 +1806,6 @@ export default function QuestionarioRTRS({
         }
 
         if (!cancelledByUserDelete && !directSuccess) {
-          // Libera item no sync_journal para o SyncEngine processar em segundo plano
           try {
             const jItem = await db.sync_journal
               .where('[auditoria_id+pergunta_id]')
@@ -1674,19 +1815,18 @@ export default function QuestionarioRTRS({
               await db.sync_journal.update(jItem.id, { status: 'pending', updated_at: new Date().toISOString() });
             }
           } catch {}
+          syncEngine.syncNow(true);
         }
 
-        // Dispara também syncNow(true) para drenar quaisquer outros itens pendentes na fila
-        syncEngine.syncNow(true);
         if (!cancelledByUserDelete) {
           if (directSuccess) {
-            success('Evidência sincronizada com sucesso na nuvem!');
+            success(preparedItems.length > 1 ? `${preparedItems.length} anexos sincronizados com sucesso!` : 'Evidência sincronizada com sucesso na nuvem!');
           } else {
-            success('Evidência anexada e sincronizando em segundo plano...');
+            success('Anexo(s) salvo(s) e sincronizando em segundo plano...');
           }
         }
       } else {
-        success('Evidência salva no aparelho. O envio ocorrerá automaticamente assim que a conexão for restabelecida.');
+        success(preparedItems.length > 1 ? `${preparedItems.length} anexos salvos no aparelho.` : 'Evidência salva no aparelho. O envio ocorrerá automaticamente assim que a conexão for restabelecida.');
       }
     } catch (err: any) {
       console.error('Erro ao processar evidência:', err);
@@ -1696,9 +1836,10 @@ export default function QuestionarioRTRS({
     }
   };
 
-  const handleRemoveEvidencia = async (id: string) => {
-    if (removingEvidenceId === id) return;
-    setRemovingEvidenceId(id);
+  const handleRemoveEvidencia = async (id: string, targetUrl?: string) => {
+    const removalKey = targetUrl ? `${id}::${targetUrl}` : id;
+    if (removingEvidenceId === removalKey) return;
+    setRemovingEvidenceId(removalKey);
 
     try {
       const canonicalId = normalizePerguntaId(id);
@@ -1708,21 +1849,93 @@ export default function QuestionarioRTRS({
       if (activeModalPerguntaId && normalizePerguntaId(activeModalPerguntaId) === canonicalId) {
         setFotoAmpliada(null);
         setPdfAmpliado(null);
+        setGalleryPreview(null);
         setActiveModalPerguntaId(null);
       }
 
-      // Exclusão Local-First Atômica (Dexie + Outbox + Supabase + Tombstone)
-      await persistRespostaTransactional(id, { evidenciaUrl: null });
+      const currentAns = respostasRef.current[canonicalId] || respostasRef.current[id] || respostas[canonicalId] || respostas[id];
+      const currentList = extractEvidenceList({
+        evidencias: currentAns?.evidencias,
+        evidencia_url: currentAns?.evidenciaUrl
+      });
+
+      if (!targetUrl || currentList.length <= 1) {
+        // Remoção total (último ou único anexo)
+        await persistRespostaTransactional(id, { evidenciaUrl: null });
+      } else {
+        // Remoção seletiva de apenas 1 anexo preservando os demais
+        const activeId = await getOrCreateRealAuditoriaId();
+        const auditIdToUse = activeId || currentAuditoriaId || auditoriaId;
+        const remaining = currentList.filter((ev) => ev.url !== targetUrl);
+        const primaryUrl = remaining[0]?.url || null;
+        const nowIso = new Date().toISOString();
+
+        const updatedItem: RespostaItem = {
+          conforme: currentAns?.conforme ?? false,
+          nao_se_aplica: currentAns?.nao_se_aplica ?? false,
+          observacao: currentAns?.observacao || '',
+          evidenciaUrl: primaryUrl,
+          evidencias: remaining,
+          numero_criterio: currentAns?.numero_criterio,
+          updated_at: nowIso
+        };
+
+        respostasRef.current = {
+          ...respostasRef.current,
+          [canonicalId]: updatedItem,
+          ...(canonicalId !== id ? { [id]: updatedItem } : {})
+        };
+        setRespostas((prev) => {
+          const next = { ...prev, [canonicalId]: updatedItem };
+          if (canonicalId !== id) next[id] = updatedItem;
+          return next;
+        });
+
+        if (auditIdToUse) {
+          await removeSingleEvidenceLocally(auditIdToUse, canonicalId, targetUrl);
+          touchAuditoriaTimestamp(auditIdToUse, nowIso);
+
+          if (isDeviceOnline && !auditIdToUse.startsWith('mock-') && !auditIdToUse.startsWith('assigned-pend-')) {
+            try {
+              const { error: updErr } = await supabase
+                .from('respostas_auditoria')
+                .upsert({
+                  auditoria_id: auditIdToUse,
+                  pergunta_id: canonicalId,
+                  conforme: updatedItem.conforme ?? false,
+                  nao_se_aplica: updatedItem.nao_se_aplica ?? false,
+                  observacoes: updatedItem.observacao || '',
+                  evidencia_url: primaryUrl,
+                  evidencias: remaining,
+                  updated_at: nowIso
+                }, { onConflict: 'auditoria_id,pergunta_id' });
+
+              if (!updErr && targetUrl.startsWith('http')) {
+                const pubMatch = targetUrl.match(/\/storage\/v1\/object\/public\/([^/]+)\/(.+)/);
+                if (pubMatch) {
+                  const bucketName = pubMatch[1];
+                  const pathInBucket = decodeURIComponent(pubMatch[2].split('?')[0]);
+                  await supabase.storage.from(bucketName).remove([pathInBucket]).catch(() => {});
+                }
+              }
+              if (!updErr) {
+                await removeJournalItem(auditIdToUse, canonicalId);
+                notifyOutboxChange();
+              }
+            } catch {}
+          }
+        }
+      }
+
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', { detail: { perguntaId: canonicalId } }));
         window.dispatchEvent(new CustomEvent('ms:outbox-changed'));
       }
 
-      const isDeviceOnline = isOnline && (typeof navigator !== 'undefined' ? navigator.onLine : true);
       if (isDeviceOnline) {
-        info('Evidência removida com sucesso.');
+        info('Anexo removido com sucesso.');
       } else {
-        info('Evidência removida do aparelho.');
+        info('Anexo removido do aparelho.');
       }
     } finally {
       setRemovingEvidenceId(null);
@@ -1910,10 +2123,11 @@ export default function QuestionarioRTRS({
         const safeConforme = ans?.conforme ?? false;
         const safeNaoSeAplica = ans?.nao_se_aplica ?? false;
         const safeObs = ans?.observacao || '';
-        let safeEvUrl = ans?.evidenciaUrl || null;
-        if (safeEvUrl && (safeEvUrl.startsWith('blob:') || safeEvUrl.includes('supabase.local') || safeEvUrl.includes('1787833477963'))) {
-          safeEvUrl = null;
-        }
+        const evList = extractEvidenceList({
+          evidencias: ans?.evidencias,
+          evidencia_url: ans?.evidenciaUrl
+        }).filter((e) => !e.url.startsWith('blob:') && !e.url.includes('supabase.local') && !e.url.includes('1787833477963'));
+        let safeEvUrl = evList[0]?.url || null;
 
         journalBatch.push({
           auditoria_id: activeId,
@@ -1922,6 +2136,7 @@ export default function QuestionarioRTRS({
           nao_se_aplica: safeNaoSeAplica,
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
+          evidencias: evList,
           numero_criterio: numCrit,
           status: 'pending' as const,
           created_at: createdAtMs,
@@ -1936,6 +2151,7 @@ export default function QuestionarioRTRS({
           nao_se_aplica: safeNaoSeAplica,
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
+          evidencias: evList,
           numero_criterio: numCrit,
           updated_at: nowIso,
           evidencia_uploaded_at: ans?.evidencia_uploaded_at || (safeEvUrl ? nowIso : null),
@@ -1949,6 +2165,7 @@ export default function QuestionarioRTRS({
           nao_se_aplica: safeNaoSeAplica,
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
+          evidencias: evList,
           updated_at: nowIso
         });
       }
@@ -2074,10 +2291,11 @@ export default function QuestionarioRTRS({
         const safeConforme = ans?.conforme ?? false;
         const safeNaoSeAplica = ans?.nao_se_aplica ?? false;
         const safeObs = ans?.observacao || '';
-        let safeEvUrl = ans?.evidenciaUrl || null;
-        if (safeEvUrl && (safeEvUrl.startsWith('blob:') || safeEvUrl.includes('supabase.local') || safeEvUrl.includes('1787833477963'))) {
-          safeEvUrl = null;
-        }
+        const evList = extractEvidenceList({
+          evidencias: ans?.evidencias,
+          evidencia_url: ans?.evidenciaUrl
+        }).filter((e) => !e.url.startsWith('blob:') && !e.url.includes('supabase.local') && !e.url.includes('1787833477963'));
+        let safeEvUrl = evList[0]?.url || null;
 
         journalBatch.push({
           auditoria_id: activeId,
@@ -2086,6 +2304,7 @@ export default function QuestionarioRTRS({
           nao_se_aplica: safeNaoSeAplica,
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
+          evidencias: evList,
           numero_criterio: p.numero_criterio,
           status: 'pending' as const,
           created_at: createdAtMs,
@@ -2100,6 +2319,7 @@ export default function QuestionarioRTRS({
           nao_se_aplica: safeNaoSeAplica,
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
+          evidencias: evList,
           numero_criterio: p.numero_criterio,
           updated_at: nowIso,
           evidencia_uploaded_at: ans?.evidencia_uploaded_at || (safeEvUrl ? nowIso : null),
@@ -2113,6 +2333,7 @@ export default function QuestionarioRTRS({
           nao_se_aplica: safeNaoSeAplica,
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
+          evidencias: evList,
           updated_at: nowIso
         });
       }
@@ -3541,91 +3762,142 @@ export default function QuestionarioRTRS({
                         </div>
                         
                         <div>
-                          {cameraLoadingId === pergunta.id ? (
-                            <div className="flex items-center gap-2.5 bg-amber-50 p-2.5 rounded-xl border border-amber-200 shadow-sm animate-pulse">
-                              <Loader2 className="w-4 h-4 animate-spin text-amber-600 shrink-0" />
-                              <div className="flex-1 min-w-0">
-                                <p className="text-xs font-bold text-amber-900">Sincronizando arquivo na nuvem...</p>
-                                <p className="text-[10px] text-amber-700">Aguarde o término do envio antes de prosseguir.</p>
-                              </div>
-                            </div>
-                          ) : !resposta?.evidenciaUrl ? (
-                            <div>
-                              <input 
-                                type="file" 
-                                id={`file-input-${pergunta.id}`} 
-                                accept="image/png,image/jpeg,image/jpg,image/webp,image/*,application/pdf" 
-                                className="hidden" 
-                                onChange={async (e) => { 
-                                  const inputEl = e.currentTarget;
-                                  const file = inputEl.files?.[0]; 
-                                  if (file) {
-                                    await handleUploadEvidencia(pergunta.id, file); 
-                                  }
-                                  try { inputEl.value = ''; } catch {}
-                                }} 
-                              />
-                              <button type="button" onClick={() => document.getElementById(`file-input-${pergunta.id}`)?.click()} className="w-full flex items-center justify-center gap-1.5 py-2 border-2 border-dashed border-emerald-300 bg-emerald-50/50 text-emerald-700 rounded-xl hover:bg-emerald-100 hover:border-emerald-400 transition-all font-bold cursor-pointer text-xs">
-                                <Camera className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>{modo === 'autoavaliacao' ? 'Enviar Evidência (PNG, JPEG ou PDF)' : 'Tirar Foto / Enviar Evidência (PNG, JPEG ou PDF)'}</span>
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center gap-2.5 bg-white p-2.5 rounded-xl border border-emerald-200 shadow-sm">
-                              <div className="bg-emerald-100 rounded-lg overflow-hidden w-9 h-9 flex items-center justify-center shrink-0 cursor-pointer hover:opacity-85 transition-opacity border border-emerald-200" onClick={() => handleOpenEvidencia(resposta.evidenciaUrl!, pergunta.id)}>
-                                {isPdfEvidence(resposta.evidenciaUrl) ? (
-                                  <FileText className="w-4 h-4 text-emerald-700" />
-                                ) : (
-                                  <img 
-                                    src={cleanEvidenceUrl(resposta.evidenciaUrl) || resposta.evidenciaUrl} 
-                                    alt="Evidência" 
-                                    className="w-full h-full object-cover" 
-                                    onError={async (e) => {
-                                      const target = e.currentTarget;
-                                      const recovered = await resolveEvidenceUrlAsync({
-                                        url: resposta.evidenciaUrl,
-                                        auditoriaId: currentAuditoriaId || auditoriaId,
-                                        perguntaId: pergunta.id
-                                      });
-                                      if (recovered && recovered !== target.src) {
-                                        target.src = recovered;
-                                        return;
-                                      }
-                                      target.style.display = 'none';
-                                      const parent = target.parentElement;
-                                      if (parent && !parent.querySelector('.broken-indicator')) {
-                                        parent.classList.add('bg-amber-50');
-                                        const indicator = document.createElement('span');
-                                        indicator.className = 'broken-indicator text-[10px] font-extrabold text-amber-700';
-                                        indicator.innerText = 'FOTO';
-                                        parent.appendChild(indicator);
-                                      }
-                                    }}
-                                  />
+                          {(() => {
+                            const evidenciasList = extractEvidenceList({
+                              evidencias: resposta?.evidencias,
+                              evidencia_url: resposta?.evidenciaUrl
+                            });
+                            const galleryUrls = evidenciasList.map((e) => e.url);
+                            const canAddMore = evidenciasList.length < MAX_EVIDENCES_PER_CRITERION;
+
+                            return (
+                              <div className="space-y-2">
+                                <input
+                                  type="file"
+                                  multiple
+                                  id={`file-input-${pergunta.id}`}
+                                  accept="image/png,image/jpeg,image/jpg,image/webp,image/*,application/pdf"
+                                  className="hidden"
+                                  onChange={async (e) => {
+                                    const inputEl = e.currentTarget;
+                                    if (inputEl.files && inputEl.files.length > 0) {
+                                      await handleUploadEvidencia(pergunta.id, inputEl.files);
+                                    }
+                                    try { inputEl.value = ''; } catch {}
+                                  }}
+                                />
+
+                                {cameraLoadingId === pergunta.id && (
+                                  <div className="flex items-center gap-2.5 bg-amber-50 p-2.5 rounded-xl border border-amber-200 shadow-sm animate-pulse">
+                                    <Loader2 className="w-4 h-4 animate-spin text-amber-600 shrink-0" />
+                                    <div className="flex-1 min-w-0">
+                                      <p className="text-xs font-bold text-amber-900">Sincronizando arquivo(s) na nuvem...</p>
+                                      <p className="text-[10px] text-amber-700">Aguarde o término do envio antes de prosseguir.</p>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {evidenciasList.length > 0 && (
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800 px-0.5">
+                                      <span>Anexos do Critério ({evidenciasList.length}/{MAX_EVIDENCES_PER_CRITERION})</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenEvidencia(evidenciasList[0].url, pergunta.id, galleryUrls, 0)}
+                                        className="text-emerald-700 underline hover:text-emerald-900 cursor-pointer"
+                                      >
+                                        Abrir Galeria
+                                      </button>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                      {evidenciasList.map((ev, evIdx) => {
+                                        const isRemovingThis = removingEvidenceId === `${pergunta.id}::${ev.url}` || removingEvidenceId === pergunta.id;
+                                        return (
+                                          <div key={`${ev.url}-${evIdx}`} className="flex items-center gap-2 bg-white p-2 rounded-xl border border-emerald-200 shadow-sm">
+                                            <div
+                                              className="bg-emerald-100 rounded-lg overflow-hidden w-9 h-9 flex items-center justify-center shrink-0 cursor-pointer hover:opacity-85 transition-opacity border border-emerald-200"
+                                              onClick={() => handleOpenEvidencia(ev.url, pergunta.id, galleryUrls, evIdx)}
+                                            >
+                                              {isPdfEvidence(ev.url) ? (
+                                                <FileText className="w-4 h-4 text-emerald-700" />
+                                              ) : (
+                                                <img
+                                                  src={ev.url}
+                                                  alt={`Evidência ${evIdx + 1}`}
+                                                  className="w-full h-full object-cover"
+                                                  onError={async (e) => {
+                                                    const target = e.currentTarget;
+                                                    const recovered = await resolveEvidenceUrlAsync({
+                                                      url: ev.url,
+                                                      auditoriaId: currentAuditoriaId || auditoriaId,
+                                                      perguntaId: pergunta.id
+                                                    });
+                                                    if (recovered && recovered !== target.src) {
+                                                      target.src = recovered;
+                                                      return;
+                                                    }
+                                                    target.style.display = 'none';
+                                                    const parent = target.parentElement;
+                                                    if (parent && !parent.querySelector('.broken-indicator')) {
+                                                      parent.classList.add('bg-amber-50');
+                                                      const indicator = document.createElement('span');
+                                                      indicator.className = 'broken-indicator text-[10px] font-extrabold text-amber-700';
+                                                      indicator.innerText = 'FOTO';
+                                                      parent.appendChild(indicator);
+                                                    }
+                                                  }}
+                                                />
+                                              )}
+                                            </div>
+                                            <div className="flex-1 min-w-0">
+                                              <p className="text-[11px] font-bold text-gray-900 truncate">
+                                                {isPdfEvidence(ev.url) ? `PDF ${evIdx + 1}` : `Anexo ${evIdx + 1}`}
+                                              </p>
+                                              <button
+                                                type="button"
+                                                onClick={() => handleOpenEvidencia(ev.url, pergunta.id, galleryUrls, evIdx)}
+                                                className="text-[10px] text-emerald-700 underline font-bold hover:text-emerald-900 cursor-pointer block text-left"
+                                              >
+                                                Visualizar
+                                              </button>
+                                            </div>
+                                            <button
+                                              type="button"
+                                              disabled={isRemovingThis}
+                                              title="Remover este anexo"
+                                              onClick={() => handleRemoveEvidencia(pergunta.id, ev.url)}
+                                              className="text-gray-400 hover:text-red-500 transition-colors p-1 rounded-lg hover:bg-red-50 cursor-pointer disabled:opacity-50 shrink-0"
+                                            >
+                                              {isRemovingThis ? (
+                                                <Loader2 className="w-3.5 h-3.5 animate-spin text-red-500" />
+                                              ) : (
+                                                <X className="w-3.5 h-3.5" />
+                                              )}
+                                            </button>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {canAddMore && cameraLoadingId !== pergunta.id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => document.getElementById(`file-input-${pergunta.id}`)?.click()}
+                                    className="w-full flex items-center justify-center gap-1.5 py-2 border-2 border-dashed border-emerald-300 bg-emerald-50/50 text-emerald-700 rounded-xl hover:bg-emerald-100 hover:border-emerald-400 transition-all font-bold cursor-pointer text-xs"
+                                  >
+                                    <Camera className="w-4 h-4 text-emerald-600 shrink-0" />
+                                    <span>
+                                      {evidenciasList.length === 0
+                                        ? (modo === 'autoavaliacao' ? 'Enviar Evidências (PNG, JPEG ou PDF)' : 'Tirar Foto / Enviar Evidências (até 5)')
+                                        : `+ Adicionar anexo (${evidenciasList.length}/${MAX_EVIDENCES_PER_CRITERION})`}
+                                    </span>
+                                  </button>
                                 )}
                               </div>
-                              <div className="flex-1 min-w-0">
-                                <p className="text-xs font-bold text-gray-900 truncate">Evidência Anexada</p>
-                                <button type="button" onClick={() => handleOpenEvidencia(resposta.evidenciaUrl!, pergunta.id)} className="text-[10px] text-emerald-700 underline font-bold hover:text-emerald-900 cursor-pointer block mt-0.5 text-left">Ver Arquivo Enviado</button>
-                              </div>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                                <button
-                                  type="button"
-                                  disabled={removingEvidenceId === pergunta.id}
-                                  title="Remover e anexar novamente"
-                                  onClick={() => handleRemoveEvidencia(pergunta.id)}
-                                  className="text-gray-400 hover:text-red-500 transition-colors p-1 rounded-lg hover:bg-red-50 cursor-pointer disabled:opacity-50"
-                                >
-                                  {removingEvidenceId === pergunta.id ? (
-                                    <Loader2 className="w-4 h-4 animate-spin text-red-500" />
-                                  ) : (
-                                    <X className="w-4 h-4" />
-                                  )}
-                                </button>
-                              </div>
-                            </div>
-                          )}
+                            );
+                          })()}
                         </div>
                       </div>
                     )}
@@ -3642,10 +3914,14 @@ export default function QuestionarioRTRS({
       </AuditWorkspaceShell>
 
       <EvidencePreviewModal
-        url={fotoAmpliada || pdfAmpliado}
+        url={galleryPreview?.urls[0] || fotoAmpliada || pdfAmpliado}
+        urls={galleryPreview?.urls || null}
+        initialIndex={galleryPreview?.index || 0}
+        title={galleryPreview?.title}
         onClose={() => {
           setFotoAmpliada(null);
           setPdfAmpliado(null);
+          setGalleryPreview(null);
           setActiveModalPerguntaId(null);
         }}
         onRecoverUrl={

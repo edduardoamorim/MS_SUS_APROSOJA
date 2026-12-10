@@ -116,7 +116,7 @@ export default function AuditUnifiedInspectionModal({
   const [pendenciasCount, setPendenciasCount] = useState(0);
   const [farmDetails, setFarmDetails] = useState<any>(null);
   const [producerInfo, setProducerInfo] = useState<any>(null);
-  const [previewMedia, setPreviewMedia] = useState<string | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<{ urls: string[]; index: number; title?: string } | null>(null);
 
   // Estados exclusivos do modo 'deliberacao'
   const [showRejectPanel, setShowRejectPanel] = useState(false);
@@ -205,6 +205,7 @@ export default function AuditUnifiedInspectionModal({
               nao_se_aplica,
               observacoes,
               evidencia_url,
+              evidencias,
               evidencia_uploaded_at,
               updated_at,
               perguntas_rtrs (
@@ -737,7 +738,10 @@ export default function AuditUnifiedInspectionModal({
               allCriterios={
                 allPanoramaCriterios.length > 0 ? allPanoramaCriterios : answeredCriterios
               }
-              onPreviewEvidence={(url) => setPreviewMedia(url)}
+              onPreviewEvidence={(urlOrUrls, startIndex = 0, title) => {
+                const list = Array.isArray(urlOrUrls) ? urlOrUrls : [urlOrUrls];
+                setPreviewMedia({ urls: list, index: startIndex, title });
+              }}
               initialFilterStatus={answeredCriterios.length > 0 ? 'respondidos' : 'todos'}
             />
           ) : (
@@ -771,7 +775,10 @@ export default function AuditUnifiedInspectionModal({
       </AuditWorkspaceShell>
 
       <EvidencePreviewModal
-        url={previewMedia}
+        url={previewMedia?.urls[0] ?? null}
+        urls={previewMedia?.urls ?? null}
+        initialIndex={previewMedia?.index ?? 0}
+        title={previewMedia?.title}
         onClose={() => setPreviewMedia(null)}
       />
     </>

@@ -385,6 +385,56 @@ export default function DashboardTecnico() {
     return assignedPropIds;
   };
 
+  const handleUploadTechnicalDocument = async ({
+    nome,
+    categoria,
+    propriedade_id,
+    file,
+  }: {
+    nome: string;
+    categoria: string;
+    propriedade_id: string;
+    file: File;
+  }) => {
+    const ext = (file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
+    const filePath = `doc_${propriedade_id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
+
+    let publicUrl = '';
+    const upMain = await supabase.storage.from('evidencias').upload(filePath, file, {
+      cacheControl: '3600',
+      upsert: true,
+      contentType: file.type || undefined,
+    });
+    if (!upMain.error) {
+      publicUrl = supabase.storage.from('evidencias').getPublicUrl(filePath).data?.publicUrl || '';
+    } else {
+      const upSec = await supabase.storage.from('documentos-e-midias').upload(filePath, file, {
+        cacheControl: '3600',
+        upsert: true,
+        contentType: file.type || undefined,
+      });
+      if (!upSec.error) {
+        publicUrl = supabase.storage.from('documentos-e-midias').getPublicUrl(filePath).data?.publicUrl || '';
+      } else {
+        throw upSec.error;
+      }
+    }
+
+    const { error: insErr } = await supabase.from('documentos_propriedade').insert([{
+      nome,
+      categoria,
+      propriedade_id,
+      arquivo_url: publicUrl,
+      ...(user?.id ? { uploaded_by: user.id } : {}),
+    }]);
+    if (insErr) {
+      error('Erro ao salvar documento: ' + insErr.message);
+      throw insErr;
+    }
+    success(`Documento "${nome}" arquivado com sucesso!`);
+    await fetchTechnicalDocuments();
+  };
+
   const fetchTechnicalDocuments = async () => {
     if (isFetchingDocsRef.current) {
       hasQueuedDocsFetchRef.current = true;
@@ -2655,6 +2705,7 @@ export default function DashboardTecnico() {
           isSyncing={isSyncing}
           isRetryingSync={isRetryingSync}
           onRetrySync={handleRetrySync}
+          onUploadDocument={handleUploadTechnicalDocument}
         />
       </div>
 

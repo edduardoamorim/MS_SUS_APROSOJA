@@ -1,6 +1,6 @@
 import rtrsQuestionsJson from '../data/rtrs_questions.json';
 import { normalizePerguntaId } from '../constants/rtrsMapping';
-import { cleanEvidenceUrl } from './evidenceService';
+import { cleanEvidenceUrl, extractEvidenceUrls } from './evidenceService';
 import type { PanoramaCriterioItem } from '../components/auditoria/PanoramaScoreRTRS';
 
 export interface CanonicalRtrsQuestion {
@@ -187,23 +187,63 @@ export function consolidateAuditCriterios(params: {
     const answered = isRowAnswered(resp);
     const isExplicitDelete = Boolean(resp?.is_explicit_delete) || explicitDeletedIds.has(q.id);
 
-    let resolvedEvidence: string | null = null;
+    let resolvedList: string[] = [];
     if (answered && !isExplicitDelete) {
-      let rawUrl = resp.evidencia_url ?? resp.evidencia;
-      if (chosen?.source === 'journal' && resp.file_blob && (!rawUrl || String(rawUrl).startsWith('blob:'))) {
+      const baseUrls = extractEvidenceUrls(resp);
+      const removedSet = new Set<string>(Array.isArray(resp?.removed_urls) ? resp.removed_urls : []);
+      const combined: string[] = [];
+      const seen = new Set<string>();
+
+      baseUrls.forEach((u) => {
+        if (removedSet.has(u)) return;
+        if (!seen.has(u)) {
+          seen.add(u);
+          combined.push(u);
+        }
+      });
+
+      if (chosen?.source === 'journal' && Array.isArray(resp?.pending_attachments)) {
+        resp.pending_attachments.forEach((pa: any) => {
+          let paUrl = cleanEvidenceUrl(pa?.preview_url);
+          if ((!paUrl || paUrl.startsWith('blob:')) && pa?.file_blob) {
+            try {
+              paUrl = cleanEvidenceUrl(URL.createObjectURL(pa.file_blob));
+            } catch {}
+          }
+          if (paUrl && !seen.has(paUrl)) {
+            seen.add(paUrl);
+            combined.push(paUrl);
+          }
+        });
+      }
+
+      if (chosen?.source === 'journal' && resp?.file_blob && (combined.length === 0 || combined.some((u) => u.startsWith('blob:')))) {
         try {
-          rawUrl = URL.createObjectURL(resp.file_blob);
+          const bUrl = cleanEvidenceUrl(URL.createObjectURL(resp.file_blob));
+          if (bUrl && !seen.has(bUrl)) {
+            seen.add(bUrl);
+            combined.unshift(bUrl);
+          }
         } catch {}
       }
-      if ((!rawUrl || String(rawUrl).startsWith('blob:')) && pendingFileUrlsByKey) {
+
+      if (pendingFileUrlsByKey) {
         const directKey = targetAuditId ? `${targetAuditId}_${q.id}` : '';
         const rowKey = resp?.auditoria_id ? `${resp.auditoria_id}_${q.id}` : '';
-        rawUrl = pendingFileUrlsByKey.get(directKey) || pendingFileUrlsByKey.get(rowKey) || pendingFileUrlsByKey.get(q.id) || rawUrl;
+        const pendingUrl = cleanEvidenceUrl(
+          pendingFileUrlsByKey.get(directKey) || pendingFileUrlsByKey.get(rowKey) || pendingFileUrlsByKey.get(q.id)
+        );
+        if (pendingUrl && !seen.has(pendingUrl)) {
+          seen.add(pendingUrl);
+          combined.push(pendingUrl);
+        }
       }
+
       if (remoteQuerySucceeded && chosen?.source === 'local' && !serverIds.has(q.id) && !pendingFileUrlsByKey?.has(q.id)) {
-        rawUrl = null;
+        resolvedList = [];
+      } else {
+        resolvedList = combined;
       }
-      resolvedEvidence = cleanEvidenceUrl(rawUrl);
     }
 
     const item: PanoramaCriterioItem = {
@@ -215,7 +255,8 @@ export function consolidateAuditCriterios(params: {
       conforme: answered ? (resp.nao_se_aplica ? false : Boolean(resp.conforme)) : null,
       nao_se_aplica: answered ? Boolean(resp.nao_se_aplica) : false,
       observacao: answered ? (resp.observacoes ?? resp.observacao ?? '') : '',
-      evidencia: resolvedEvidence,
+      evidencia: resolvedList[0] ?? null,
+      evidencias: resolvedList,
     };
 
     allCriterios.push(item);

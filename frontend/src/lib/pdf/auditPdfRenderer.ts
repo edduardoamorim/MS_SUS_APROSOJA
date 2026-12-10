@@ -1,6 +1,6 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { AuditReportData } from './types';
+import type { AuditReportData, CriterioReportItem } from './types';
 import { getAppLogoDataUrl, batchLoadEvidenceImages } from './imageLoader';
 
 /**
@@ -479,8 +479,10 @@ export async function generateAuditPdf(
   p3Y += 9;
 
   const fullTableBody = data.criterios.map(c => {
-    const hasPhoto = evidenceMap.has(c.evidenciaUrl || '') || (c.evidenciaUrl && !c.evidenciaUrl.startsWith('blob:'));
-    const obsText = c.observacao ? c.observacao : (hasPhoto ? '[Foto Anexada]' : '—');
+    const allUrls = c.evidenciasUrls && c.evidenciasUrls.length > 0 ? c.evidenciasUrls : (c.evidenciaUrl ? [c.evidenciaUrl] : []);
+    const hasPhoto = allUrls.some(u => evidenceMap.has(u) || (u && !u.startsWith('blob:')));
+    const photoBadge = allUrls.length > 1 ? `[${allUrls.length} Anexos]` : '[Foto Anexada]';
+    const obsText = c.observacao ? c.observacao : (hasPhoto ? photoBadge : '—');
     return [
       c.numero_criterio,
       cleanText(c.secao.replace(/^Princípio \d:\s*/, '')),
@@ -534,7 +536,14 @@ export async function generateAuditPdf(
   // =========================================================================
   // PÁGINA FINAL: ANEXO FOTOGRÁFICO (se houver) & TERMO DE ASSINATURAS
   // =========================================================================
-  const photoItems = data.criterios.filter(c => c.evidenciaUrl && evidenceMap.has(c.evidenciaUrl));
+  const photoItems: Array<{ criterio: CriterioReportItem; url: string; photoIndex: number; photoTotal: number }> = [];
+  for (const c of data.criterios) {
+    const urls = (c.evidenciasUrls && c.evidenciasUrls.length > 0 ? c.evidenciasUrls : (c.evidenciaUrl ? [c.evidenciaUrl] : []))
+      .filter(u => evidenceMap.has(u));
+    urls.forEach((u, idx) => {
+      photoItems.push({ criterio: c, url: u, photoIndex: idx + 1, photoTotal: urls.length });
+    });
+  }
   let photoBottomY = 20;
 
   if (photoItems.length > 0) {
@@ -564,8 +573,8 @@ export async function generateAuditPdf(
     let col = 0;
 
     for (let i = 0; i < photoItems.length; i++) {
-      const pItem = photoItems[i];
-      const base64 = evidenceMap.get(pItem.evidenciaUrl!)!;
+      const { criterio: pItem, url: photoUrl, photoIndex, photoTotal } = photoItems[i];
+      const base64 = evidenceMap.get(photoUrl)!;
 
       // Se estourar a página, cria nova página
       if (photoY + imgH + 16 > pageHeight - 20) {
@@ -594,7 +603,8 @@ export async function generateAuditPdf(
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.5);
       doc.setTextColor(15, 23, 42);
-      doc.text(`Critério ${pItem.numero_criterio} (${pItem.status})`, currentX + 2, photoY + imgH + 4);
+      const photoSuffix = photoTotal > 1 ? ` - Foto ${photoIndex}/${photoTotal}` : '';
+      doc.text(`Critério ${pItem.numero_criterio}${photoSuffix} (${pItem.status})`, currentX + 2, photoY + imgH + 4);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(6.5);
