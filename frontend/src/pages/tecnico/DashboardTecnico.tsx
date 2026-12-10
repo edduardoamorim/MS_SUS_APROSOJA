@@ -17,6 +17,9 @@ import CityInput from '../../components/form/CityInput';
 import ProducerInput from '../../components/form/ProducerInput';
 import { ListSkeleton, AuditCardSkeleton } from '../../components/ui/Skeleton';
 import ConfirmAction from '../../components/ui/ConfirmAction';
+import EvidencePreviewModal from '../../components/ui/EvidencePreviewModal';
+import DocumentsExplorer from '../../components/documentos/DocumentsExplorer';
+import PendenciasManagerModal from '../../components/pendencias/PendenciasManagerModal';
 import AuditDetailModal from '../../components/auditoria/AuditDetailModal';
 import ModalErrorBoundary from '../../components/ui/ModalErrorBoundary';
 import { resolveMunicipioFromCarOrName } from '../../lib/geoUtils';
@@ -130,61 +133,7 @@ export function getInitialFarmsGeoJSON(): FeatureCollection {
 }
 
 function formatMunicipioName(str?: string | null): string {
-  if (!str || str.trim().length === 0) return 'Mato Grosso do Sul, MS';
-  let clean = str.trim().replace(/,\s*MS$/i, '').trim();
-
-  const mapAccents: Record<string, string> = {
-    '5005251': 'Maracaju',
-    '5002902': 'Chapadão do Sul',
-    '5000203': 'Água Clara',
-    '5006606': 'Ponta Porã',
-    '5003207': 'Corumbá',
-    '5002704': 'Campo Grande',
-    '5003702': 'Dourados',
-    '5007901': 'Sidrolândia',
-    '5008305': 'Três Lagoas',
-    '5006200': 'Nova Andradina',
-    '5006309': 'Paranaíba',
-    '5005707': 'Naviraí',
-    '5001102': 'Aquidauana',
-    '5002209': 'Bonito',
-    '5007307': 'Rio Verde de Mato Grosso',
-    'agua clara': 'Água Clara',
-    'água clara': 'Água Clara',
-    'chapadao do sul': 'Chapadão do Sul',
-    'chapadão do sul': 'Chapadão do Sul',
-    'ponta pora': 'Ponta Porã',
-    'ponta porã': 'Ponta Porã',
-    'corumba': 'Corumbá',
-    'corumbá': 'Corumbá',
-    'maracaju': 'Maracaju',
-    'tres lagoas': 'Três Lagoas',
-    'três lagoas': 'Três Lagoas',
-    'sidrolandia': 'Sidrolândia',
-    'sidrolândia': 'Sidrolândia',
-    'navirai': 'Naviraí',
-    'naviraí': 'Naviraí',
-    'paranaiba': 'Paranaíba',
-    'paranaíba': 'Paranaíba',
-    'rio verde': 'Rio Verde de Mato Grosso',
-    'rio verde de mato grosso': 'Rio Verde de Mato Grosso'
-  };
-
-  const lower = clean.toLowerCase();
-  if (mapAccents[lower]) {
-    return `${mapAccents[lower]}, MS`;
-  }
-
-  const titleCase = clean
-    .toLowerCase()
-    .split(' ')
-    .map(word => {
-      if (['de', 'do', 'da', 'dos', 'das', 'e'].includes(word)) return word;
-      return word.charAt(0).toUpperCase() + word.slice(1);
-    })
-    .join(' ');
-
-  return `${titleCase}, MS`;
+  return resolveMunicipioFromCarOrName(null, null, str);
 }
 
 function getTechnicianColor(nameOrId?: string, index: number = 0): string {
@@ -273,23 +222,27 @@ export default function DashboardTecnico() {
     };
   }, [activeTab]);
 
+  const showQuestionarioRef = useRef(false);
+
   useEffect(() => {
     const handleEvidenceUploaded = () => {
+      if (showQuestionarioRef.current) return;
       fetchTechnicalDocuments();
     };
-    const handleSyncComplete = () => {
-      fetchTechnicalDocuments();
-      fetchAudits(true);
-    };
-    const handleAuditUpdated = () => {
-      fetchAudits(true);
-      fetchTechnicalDocuments();
+    let syncRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleDashboardRefresh = () => {
+      if (showQuestionarioRef.current) return;
+      if (syncRefreshTimer) clearTimeout(syncRefreshTimer);
+      syncRefreshTimer = setTimeout(() => {
+        if (showQuestionarioRef.current) return;
+        fetchAudits(true);
+        fetchTechnicalDocuments();
+      }, 350);
     };
 
     window.addEventListener('ms:evidence-uploaded', handleEvidenceUploaded);
-    window.addEventListener('ms:sync-complete', handleSyncComplete);
-    window.addEventListener('ms:outbox-changed', handleSyncComplete);
-    window.addEventListener('ms:audit-updated', handleAuditUpdated);
+    window.addEventListener('ms:sync-complete', scheduleDashboardRefresh);
+    window.addEventListener('ms:audit-updated', scheduleDashboardRefresh);
 
     // Inscrição Realtime leve do Supabase em auditorias e respostas_auditoria
     let realtimeChannel: any = null;
@@ -297,8 +250,10 @@ export default function DashboardTecnico() {
       try {
         let timer: any = null;
         const debouncedRefresh = () => {
+          if (showQuestionarioRef.current) return;
           if (timer) clearTimeout(timer);
           timer = setTimeout(() => {
+            if (showQuestionarioRef.current) return;
             fetchAudits(true);
             fetchTechnicalDocuments();
           }, 400);
@@ -315,10 +270,10 @@ export default function DashboardTecnico() {
     }
 
     return () => {
+      if (syncRefreshTimer) clearTimeout(syncRefreshTimer);
       window.removeEventListener('ms:evidence-uploaded', handleEvidenceUploaded);
-      window.removeEventListener('ms:sync-complete', handleSyncComplete);
-      window.removeEventListener('ms:outbox-changed', handleSyncComplete);
-      window.removeEventListener('ms:audit-updated', handleAuditUpdated);
+      window.removeEventListener('ms:sync-complete', scheduleDashboardRefresh);
+      window.removeEventListener('ms:audit-updated', scheduleDashboardRefresh);
       if (realtimeChannel && supabase) {
         try {
           supabase.removeChannel(realtimeChannel);
@@ -1420,12 +1375,6 @@ export default function DashboardTecnico() {
     return { prospecao, previa, oficial };
   }, [auditorias]);
   const [selectedPropForPends, setSelectedPropForPends] = useState<any>(null);
-  const [propPendencias, setPropPendencias] = useState<any[]>([]);
-  const [loadingPends, setLoadingPends] = useState(false);
-  const [isNewPendFormOpen, setIsNewPendFormOpen] = useState(false);
-  const [newPendData, setNewPendData] = useState({ titulo: '', descricao: '', prazo: '' });
-  const [rejectingPendId, setRejectingPendId] = useState<string | null>(null);
-  const [motivoRejeicaoText, setMotivoRejeicaoText] = useState('');
 
   // Autonomy States
   // properties initialized above with getInitialDefaultProperties
@@ -1433,7 +1382,6 @@ export default function DashboardTecnico() {
   const [showCreateFarmModal, setShowCreateFarmModal] = useState(false);
   const [showScheduleAuditModal, setShowScheduleAuditModal] = useState(false);
   const [certifyConfirmId, setCertifyConfirmId] = useState<string | null>(null);
-  const [deletePendConfirmId, setDeletePendConfirmId] = useState<string | null>(null);
 
   // Prospecção States
   const [produtorOption, setProdutorOption] = useState<'existente' | 'novo'>('existente');
@@ -1465,6 +1413,7 @@ export default function DashboardTecnico() {
     propriedade_id: '',
     data_agendamento: new Date().toISOString().split('T')[0]
   });
+  const [pendenciasReviewByProp, setPendenciasReviewByProp] = useState<Record<string, number>>({});
 
   // Mock fallbacks if no database entries exist
   const [mockAuditorias, setMockAuditorias] = useState<any[]>([
@@ -1588,7 +1537,7 @@ export default function DashboardTecnico() {
     try {
       const [respRes, pendRes] = await Promise.all([
         supabase.from('respostas_auditoria').select('auditoria_id, updated_at, created_at'),
-        supabase.from('pendencias').select('propriedade_id, updated_at, created_at')
+        supabase.from('pendencias').select('propriedade_id, status, updated_at, created_at')
       ]);
 
       if (respRes.data) {
@@ -1604,8 +1553,12 @@ export default function DashboardTecnico() {
       }
 
       if (pendRes.data) {
+        const reviewCounts: Record<string, number> = {};
         pendRes.data.forEach((p: any) => {
           if (!p.propriedade_id) return;
+          if (p.status === 'Em Análise') {
+            reviewCounts[p.propriedade_id] = (reviewCounts[p.propriedade_id] || 0) + 1;
+          }
           const ts = p.updated_at || p.created_at;
           if (!ts) return;
           const currentMax = propPendsMap.get(p.propriedade_id);
@@ -1613,6 +1566,7 @@ export default function DashboardTecnico() {
             propPendsMap.set(p.propriedade_id, ts);
           }
         });
+        setPendenciasReviewByProp(reviewCounts);
       }
     } catch (err) {
       console.warn('Erro ao carregar timestamps de atividade:', err);
@@ -2808,188 +2762,44 @@ export default function DashboardTecnico() {
     setSelectedAuditForDetail(null);
     setQuestionarioInitialTab(initialTab);
     setActiveAuditoria(auditoria);
+    showQuestionarioRef.current = true;
     setShowQuestionario(true);
   };
 
   const handleComplete = async (auditoriaId: string) => {
+    // Fecha o modal imediatamente (0ms) para resposta visual instantânea
+    showQuestionarioRef.current = false;
+    setShowQuestionario(false);
+
     const nowIso = new Date().toISOString();
     if (auditoriaId) {
-      await updateCachedAuditoria(auditoriaId, { status: 'Aguardando Aprovação', ultima_alteracao_at: nowIso });
+      updateCachedAuditoria(auditoriaId, { status: 'Aguardando Aprovação', ultima_alteracao_at: nowIso }).catch(() => {});
       setAuditorias(prev => prev.map(a => a.id === auditoriaId ? { ...a, status: 'Aguardando Aprovação', ultima_alteracao_at: nowIso } : a));
     }
 
-    if (auditoriaId.startsWith('mock-') || auditoriaId.startsWith('prop-audit-')) {
-      setShowQuestionario(false);
-      fetchAudits(true);
-      fetchTechnicalDocuments();
-      return;
-    }
-
-    try {
-      await supabase
+    if (auditoriaId && !auditoriaId.startsWith('mock-') && !auditoriaId.startsWith('prop-audit-')) {
+      supabase
         .from('auditorias')
         .update({ status: 'Aguardando Aprovação', updated_at: nowIso })
-        .eq('id', auditoriaId);
-      setShowQuestionario(false);
+        .eq('id', auditoriaId)
+        .then(() => {
+          fetchAudits(true);
+          fetchTechnicalDocuments();
+          fetchCollaborativeMapData();
+        }, (err: any) => {
+          console.warn('Aviso ao atualizar status final da auditoria:', err);
+          fetchAudits(true);
+          fetchTechnicalDocuments();
+        });
+    } else {
       fetchAudits(true);
       fetchTechnicalDocuments();
-    } catch (err: any) {
-      console.warn('Aviso ao atualizar status final da auditoria:', err);
-      setShowQuestionario(false);
-      fetchAudits(true);
     }
   };
 
   // Funções de Pendências
-  const handleOpenPendencias = async (prop: any) => {
+  const handleOpenPendencias = (prop: any) => {
     setSelectedPropForPends(prop);
-    setLoadingPends(true);
-
-    if (prop.id.startsWith('mock-')) {
-      const pends = mockPendencias.filter(p => p.propriedade_id === prop.id);
-      setPropPendencias(pends);
-      setLoadingPends(false);
-      return;
-    }
-
-    // 1. Leitura Local-First imediata do Dexie (0ms)
-    try {
-      const localPends = await getCachedPendenciasByPropriedade(prop.id);
-      if (localPends && localPends.length > 0) {
-        setPropPendencias(localPends);
-      }
-    } catch (e) {}
-
-    // 2. Se offline, encerra imediatamente mantendo os dados locais
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setLoadingPends(false);
-      return;
-    }
-
-    try {
-      const { data, error: err } = await supabase
-        .from('pendencias')
-        .select('*')
-        .eq('propriedade_id', prop.id)
-        .order('created_at', { ascending: false });
-      if (err) throw err;
-      if (data) {
-        setPropPendencias(data);
-        await bulkSavePendencias(data);
-      }
-    } catch (err: any) {
-      console.warn('Aviso ao carregar pendências remotas:', err);
-    } finally {
-      setLoadingPends(false);
-    }
-  };
-
-  const handleAddPendency = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedPropForPends) return;
-
-    if (newPendData.prazo) {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const parts = newPendData.prazo.split('-');
-      const selectedDate = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-      selectedDate.setHours(0, 0, 0, 0);
-      
-      if (selectedDate < today) {
-        warning('O prazo limite não pode ser uma data retroativa (no passado)!');
-        return;
-      }
-    }
-
-    // Modo Campo Offline: Enfileira pendência na Outbox se estiver offline
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      const offlinePendId = generateUUID();
-      const offlinePend = {
-        id: offlinePendId,
-        propriedade_id: selectedPropForPends.id,
-        titulo: newPendData.titulo,
-        descricao: newPendData.descricao,
-        prazo: newPendData.prazo || null,
-        status: 'Pendente',
-        criado_por: user?.id || null,
-        created_at: new Date().toISOString()
-      };
-
-      await enqueueMutation({
-        table: 'pendencias',
-        action: 'insert',
-        payload: offlinePend
-      });
-
-      setPropPendencias([offlinePend, ...propPendencias]);
-      setIsNewPendFormOpen(false);
-      setNewPendData({ titulo: '', descricao: '', prazo: '' });
-      success('Pendência registrada e salva no aparelho (Modo Campo)!');
-      return;
-    }
-
-    if (selectedPropForPends.id.startsWith('mock-')) {
-      const newPend = {
-        id: `mock-pend-${Date.now()}`,
-        propriedade_id: selectedPropForPends.id,
-        titulo: newPendData.titulo,
-        descricao: newPendData.descricao,
-        prazo: newPendData.prazo || null,
-        status: 'Pendente',
-        created_at: new Date().toISOString()
-      };
-      setMockPendencias([newPend, ...mockPendencias]);
-      setPropPendencias([newPend, ...propPendencias]);
-      setIsNewPendFormOpen(false);
-      setNewPendData({ titulo: '', descricao: '', prazo: '' });
-      return;
-    }
-
-    try {
-      let payload: any = {
-        propriedade_id: selectedPropForPends.id,
-        titulo: newPendData.titulo,
-        descricao: newPendData.descricao,
-        prazo: newPendData.prazo || null,
-        status: 'Pendente',
-        criado_por: user?.id || null,
-        tecnico_responsavel_id: user?.id || null
-      };
-
-      let { data, error: err } = await supabase
-        .from('pendencias')
-        .insert([payload])
-        .select()
-        .single();
-
-      // Fallback de Autocura: se o PostgREST schema cache estiver desatualizado para tecnico_responsavel_id ou criado_por
-      if (err && (err.message?.includes('tecnico_responsavel_id') || err.message?.includes('criado_por') || err.message?.includes('schema cache'))) {
-        console.warn('Re-tentando inserção de pendência sem colunas opcionais devido a erro no schema cache:', err.message);
-        delete payload.tecnico_responsavel_id;
-        delete payload.criado_por;
-
-        const retry = await supabase
-          .from('pendencias')
-          .insert([payload])
-          .select()
-          .single();
-
-        data = retry.data;
-        err = retry.error;
-      }
-
-      if (err) throw err;
-
-      if (data) {
-        setPropPendencias([data, ...propPendencias]);
-      }
-      setIsNewPendFormOpen(false);
-      setNewPendData({ titulo: '', descricao: '', prazo: '' });
-      success('Pendência criada com sucesso!');
-    } catch (err: any) {
-      console.error('Erro ao criar pendência:', err);
-      error('Erro ao criar pendência: ' + err.message);
-    }
   };
 
   const sampleEvidenceSVG = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600"><rect width="800" height="600" fill="%230f172a"/><rect x="40" y="40" width="720" height="520" rx="16" fill="%231e293b" stroke="%23334155" stroke-width="2"/><circle cx="400" cy="240" r="80" fill="%2310b981" opacity="0.2"/><path d="M400 180 L440 220 L420 220 L420 280 L380 280 L380 220 L360 220 Z" fill="%2310b981"/><text x="400" y="360" font-family="sans-serif" font-size="24" font-weight="bold" fill="%23f8fafc" text-anchor="middle">Evidência de Campo RTRS</text><text x="400" y="400" font-family="sans-serif" font-size="16" fill="%2394a3b8" text-anchor="middle">Comprovante de Conformidade Ambiental e Social</text><rect x="250" y="450" width="300" height="44" rx="22" fill="%2310b981"/><text x="400" y="478" font-family="sans-serif" font-size="14" font-weight="bold" fill="%23ffffff" text-anchor="middle">Documento Verificado ✓</text></svg>`;
@@ -3022,109 +2832,6 @@ export default function DashboardTecnico() {
       error('Falha ao sincronizar: ' + (err?.message || 'erro de conexão'));
     } finally {
       setIsRetryingSync(false);
-    }
-  };
-
-  const handleConfirmReject = async (id: string) => {
-    if (!motivoRejeicaoText.trim()) {
-      warning('Por favor, informe o motivo da rejeição ou os ajustes necessários.');
-      return;
-    }
-
-    if (id.startsWith('mock-')) {
-      setMockPendencias(mockPendencias.map(p => p.id === id ? { ...p, status: 'Pendente', motivo_rejeicao: motivoRejeicaoText } : p));
-      setPropPendencias(propPendencias.map(p => p.id === id ? { ...p, status: 'Pendente', motivo_rejeicao: motivoRejeicaoText } : p));
-      setRejectingPendId(null);
-      setMotivoRejeicaoText('');
-      success('Pendência rejeitada e devolvida ao produtor!');
-      return;
-    }
-
-    try {
-      const payload = {
-        status: 'Pendente',
-        motivo_rejeicao: motivoRejeicaoText
-      };
-      const { error: err } = await supabase
-        .from('pendencias')
-        .update(payload)
-        .eq('id', id);
-      if (err) throw err;
-
-      const targetPend = propPendencias.find(p => p.id === id);
-      if (targetPend) {
-        await syncPendencyStatusWithRtrsAnswer(targetPend, 'Pendente');
-      }
-
-      setPropPendencias(propPendencias.map(p => p.id === id ? { ...p, ...payload } : p));
-      setRejectingPendId(null);
-      setMotivoRejeicaoText('');
-      success('Pendência rejeitada e devolvida ao produtor com as observações!');
-    } catch (err: any) {
-      console.error('Erro ao rejeitar pendência:', err);
-      error('Erro ao rejeitar pendência: ' + err.message);
-    }
-  };
-
-  const handleUpdatePendencyStatus = async (id: string, newStatus: 'Resolvida' | 'Pendente') => {
-    if (id.startsWith('mock-')) {
-      setMockPendencias(mockPendencias.map(p => p.id === id ? { ...p, status: newStatus } : p));
-      setPropPendencias(propPendencias.map(p => p.id === id ? { ...p, status: newStatus } : p));
-      return;
-    }
-
-    try {
-      const targetPend = propPendencias.find(p => p.id === id);
-      const payload: any = { status: newStatus };
-      if (newStatus === 'Resolvida') {
-        payload.resolucao_descricao = targetPend?.resolucao_descricao || 'Resolvido in loco pelo técnico.';
-      }
-      const { error: err } = await supabase
-        .from('pendencias')
-        .update(payload)
-        .eq('id', id);
-      if (err) throw err;
-
-      if (targetPend) {
-        await syncPendencyStatusWithRtrsAnswer(targetPend, newStatus);
-      }
-
-      setPropPendencias(propPendencias.map(p => p.id === id ? { ...p, ...payload } : p));
-      success('Status da pendência atualizado com sucesso!');
-    } catch (err: any) {
-      console.error('Erro ao atualizar status da pendência:', err);
-      error('Erro ao atualizar status: ' + err.message);
-    }
-  };
-
-  const handleDeletePendency = async (id: string) => {
-    setDeletePendConfirmId(id);
-  };
-
-  const executeDeletePendency = async () => {
-    const id = deletePendConfirmId;
-    if (!id) return;
-
-    if (id.startsWith('mock-')) {
-      setMockPendencias(mockPendencias.filter(p => p.id !== id));
-      setPropPendencias(propPendencias.filter(p => p.id !== id));
-      return;
-    }
-
-    try {
-      const { error: err } = await supabase
-        .from('pendencias')
-        .delete()
-        .eq('id', id);
-      if (err) throw err;
-
-      setPropPendencias(propPendencias.filter(p => p.id !== id));
-      success('Pendência removida com sucesso!');
-    } catch (err: any) {
-      console.error('Erro ao excluir pendência:', err);
-      error('Erro ao excluir pendência: ' + err.message);
-    } finally {
-      setDeletePendConfirmId(null);
     }
   };
 
@@ -3667,6 +3374,17 @@ export default function DashboardTecnico() {
                                   </span>
                                 </div>
                               )}
+                              {(() => {
+                                const targetPropId = prop?.id || auditoria.propriedade_id;
+                                const reviewCount = targetPropId ? (pendenciasReviewByProp[targetPropId] || 0) : 0;
+                                if (reviewCount <= 0) return null;
+                                return (
+                                  <div className="mt-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-extrabold w-fit animate-pulse">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                    <span>{reviewCount} resolução(ões) do produtor para avaliar</span>
+                                  </div>
+                                );
+                              })()}
                             </div>
                           </div>
 
@@ -3682,10 +3400,19 @@ export default function DashboardTecnico() {
                         <div className="flex gap-2">
                           <button
                             onClick={() => handleOpenPendencias(prop)}
-                            className="group/btn flex-1 py-2.5 bg-amber-100/80 hover:bg-amber-200/80 text-amber-950 border border-amber-300/80 rounded-2xl flex items-center justify-center gap-2 font-extrabold text-xs transition-all duration-300 hover:scale-105 active:scale-95 cursor-pointer shadow-2xs"
+                            className={`group/btn flex-1 py-2.5 border rounded-2xl flex items-center justify-center gap-2 font-extrabold text-xs transition-all duration-300 hover:scale-105 active:scale-95 cursor-pointer shadow-2xs ${
+                              ((prop?.id || auditoria.propriedade_id) && (pendenciasReviewByProp[prop?.id || auditoria.propriedade_id] || 0) > 0)
+                                ? 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-indigo-300'
+                                : 'bg-amber-100/80 hover:bg-amber-200/80 text-amber-950 border-amber-300/80'
+                            }`}
                           >
                             <ClipboardList className="w-4 h-4 text-[#C59B27] transition-transform group-hover/btn:scale-110 duration-300" />
                             <span>Pendências</span>
+                            {((prop?.id || auditoria.propriedade_id) && (pendenciasReviewByProp[prop?.id || auditoria.propriedade_id] || 0) > 0) && (
+                              <span className="px-1.5 py-0.2 rounded-full bg-indigo-600 text-white text-[10px] font-black">
+                                {pendenciasReviewByProp[prop?.id || auditoria.propriedade_id]}
+                              </span>
+                            )}
                           </button>
 
                           {auditoria.status === 'Aguardando Aprovação' || auditoria.status === 'Em Análise' ? (
@@ -3746,386 +3473,46 @@ export default function DashboardTecnico() {
         )}
       </div>
 
-            {/* ====== TAB: DOCUMENTAÇÃO & EVIDÊNCIAS COM MOTION FLUIDO ====== */}
-      <div className={activeTab === 'documentacao' ? 'block space-y-6 animate-fade-in-up duration-300' : 'hidden'}>
-        <div className="bg-white p-4 sm:p-6 rounded-3xl border border-slate-200/80 shadow-xs flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-          <div>
-            <div className="inline-flex items-center gap-2 bg-[#1B7547]/10 text-[#1B7547] px-3 py-1 rounded-full text-xs font-extrabold uppercase tracking-wider mb-2">
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>Repositório Técnico de Arquivos</span>
-            </div>
-            <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
-              Histórico de Documentação & Evidências
-            </h2>
-            <p className="text-slate-500 text-xs mt-1 font-medium">
-              Central de controle de laudos, licenças, CAR, fotos e comprovantes de conformidade RTRS das propriedades.
-            </p>
-          </div>
-        </div>
-
-        {/* Filtros Responsivos da Documentação & Seletor de Modo de Visualização */}
-        <div className="bg-white p-4 rounded-3xl border border-slate-200/80 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 shadow-xs">
-          <div className="relative w-full lg:w-72">
-            <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-slate-400" />
-            <input
-              type="text"
-              placeholder="Buscar documento, critério ou fazenda..."
-              value={docSearchQuery}
-              onChange={(e) => setDocSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-2xl text-xs font-medium focus:outline-none focus:ring-4 focus:ring-[#1B7547]/15 focus:border-[#1B7547] shadow-xs transition-all"
-            />
-          </div>
-
-          <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center w-full lg:w-auto">
-            <select
-              value={selectedDocPropId}
-              onChange={(e) => setSelectedDocPropId(e.target.value)}
-              className="w-full sm:w-auto px-4 py-2.5 bg-white border border-slate-200 rounded-2xl text-xs font-extrabold text-slate-800 outline-none cursor-pointer focus:ring-4 focus:ring-[#1B7547]/15 focus:border-[#1B7547] transition-all shadow-2xs"
-            >
-              <option value="">Todas as Minhas Fazendas</option>
-              {(() => {
-                const map = new Map<string, string>();
-                (properties || []).forEach(p => {
-                  if (p.id && p.nome_fazenda) map.set(p.id, p.nome_fazenda);
-                });
-                (auditorias || []).forEach(a => {
-                  const p = Array.isArray(a.propriedades) ? a.propriedades[0] : a.propriedades;
-                  const pId = a.propriedade_id || p?.id;
-                  const pNome = p?.nome_fazenda || a.nome_fazenda;
-                  if (pId && pNome && pNome !== 'Fazenda') map.set(pId, pNome);
-                });
-                (documentos || []).forEach(d => {
-                  if (d.propriedade_id && d.fazendaNome && d.fazendaNome !== 'Fazenda' && d.fazendaNome !== 'Geral') {
-                    map.set(d.propriedade_id, d.fazendaNome);
-                  }
-                });
-                return Array.from(map.entries()).map(([id, nome]) => (
-                  <option key={id} value={id}>{nome}</option>
-                ));
-              })()}
-            </select>
-
-            <select
-              value={selectedDocCategoria}
-              onChange={(e) => setSelectedDocCategoria(e.target.value)}
-              className="w-full sm:w-auto px-4 py-2.5 bg-white border border-slate-200 rounded-2xl text-xs font-extrabold text-slate-800 outline-none cursor-pointer focus:ring-4 focus:ring-[#1B7547]/15 focus:border-[#1B7547] transition-all shadow-2xs"
-            >
-              <option value="">Todas as Categorias</option>
-              <option value="CAR">CAR</option>
-              <option value="LAU">Licença Ambiental (LAU)</option>
-              <option value="EPI">Comprovante de EPI</option>
-              <option value="Checklist RTRS">Checklist RTRS</option>
-              <option value="Regularização">Regularização</option>
-              <option value="Outros">Outros</option>
-            </select>
-
-            {/* Seletor Segmentado de Modo de Visualização */}
-            <div className="flex items-center justify-center bg-slate-100 p-1 rounded-2xl border border-slate-200/80 shadow-2xs shrink-0 self-stretch sm:self-auto">
-              <button
-                type="button"
-                onClick={() => setDocViewMode('auto')}
-                title="Modo Automático (Cards no Celular, Tabela no Desktop)"
-                className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all duration-200 flex items-center justify-center gap-1.5 cursor-pointer ${
-                  docViewMode === 'auto'
-                    ? 'bg-[#1B7547] text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <span>Auto</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDocViewMode('cards')}
-                title="Visualização em Cards"
-                className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all duration-200 flex items-center justify-center gap-1.5 cursor-pointer ${
-                  docViewMode === 'cards'
-                    ? 'bg-[#1B7547] text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <LayoutGrid className="w-3.5 h-3.5" />
-                <span>Cards</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDocViewMode('table')}
-                title="Visualização em Tabela"
-                className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all duration-200 flex items-center justify-center gap-1.5 cursor-pointer ${
-                  docViewMode === 'table'
-                    ? 'bg-[#1B7547] text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Table2 className="w-3.5 h-3.5" />
-                <span>Tabela</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Container Principal de Arquivos (Cards Mobile / Tabela Desktop) */}
-        <div className="bg-white rounded-3xl border border-slate-200/80 shadow-xs overflow-hidden">
-          {loadingDocs && documentos.length === 0 ? (
-            <div className="py-12 text-center text-slate-500 flex flex-col items-center gap-2">
-              <Loader2 className="w-6 h-6 animate-spin text-[#1B7547]" />
-              <span className="text-xs font-extrabold">Carregando histórico de arquivos...</span>
-            </div>
-          ) : filteredDocs.length === 0 ? (
-            <div className="py-12 text-center text-slate-400 font-medium">
-              <FolderOpen className="w-8 h-8 mx-auto mb-2 text-slate-300" />
-              <p className="font-extrabold text-sm text-slate-700">Nenhum documento encontrado</p>
-              <p className="text-xs text-slate-400 mt-1">
-                {documentos.length === 0
-                  ? 'Anexe comprovantes, fotos ou evidências no questionário RTRS para visualizá-los aqui.'
-                  : 'Nenhum resultado corresponde aos filtros selecionados.'}
-              </p>
-            </div>
-          ) : (
-            <>
-              {/* MODO BENTO CARDS (Mobile / Forçado por seletor) */}
-              {(docViewMode === 'cards' || docViewMode === 'auto') && (
-                <div className={docViewMode === 'cards' ? 'block' : 'block md:hidden'}>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 p-3 sm:p-4">
-                    {filteredDocs.map((doc) => {
-                      const isPdf = !!doc.arquivo_url?.toLowerCase().includes('.pdf');
-                      const isPending = !!doc.isLocalPending;
-                      const isFailed = !!doc.hasError || (isPending && (connectionState as string) === 'FAILED');
-
-                      return (
-                        <div
-                          key={`card-${doc.id || doc.nome}-${doc.propriedade_id}`}
-                          className="rounded-xl p-4 shadow-sm border border-slate-200 bg-white flex flex-col justify-between gap-3 hover:border-slate-300 transition-colors"
-                        >
-                          <div className="space-y-3">
-                            {/* Topo: Badges de Status de Sincronização e Categoria */}
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              {isFailed ? (
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-rose-50 text-rose-800 border border-rose-300 shadow-2xs">
-                                    <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
-                                    <span>Falha no envio</span>
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={handleRetrySync}
-                                    disabled={isRetryingSync || isSyncing}
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-extrabold bg-rose-100 hover:bg-rose-200 active:bg-rose-300 text-rose-900 transition-colors disabled:opacity-50 cursor-pointer"
-                                    title="Tentar sincronizar novamente"
-                                  >
-                                    <RotateCw className={`w-3 h-3 ${(isRetryingSync || isSyncing) ? 'animate-spin' : ''}`} />
-                                    <span>Tentar novamente</span>
-                                  </button>
-                                </div>
-                              ) : isPending ? (
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs shrink-0" title="Evidência salva no aparelho. Aguardando sincronização com a nuvem.">
-                                    <Clock className="w-3 h-3 text-amber-700 animate-pulse shrink-0" />
-                                    <span>Pendente no Celular</span>
-                                  </span>
-                                  {isOnline && (
-                                    <button
-                                      type="button"
-                                      onClick={handleRetrySync}
-                                      disabled={isRetryingSync || isSyncing}
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-extrabold bg-amber-200/80 hover:bg-amber-300 text-amber-950 transition-colors disabled:opacity-50 cursor-pointer"
-                                      title="Enviar agora para a nuvem"
-                                    >
-                                      <RotateCw className={`w-2.5 h-2.5 ${(isRetryingSync || isSyncing) ? 'animate-spin' : ''}`} />
-                                      <span>Enviar</span>
-                                    </button>
-                                  )}
-                                </div>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-emerald-50 text-emerald-800 border border-emerald-200/80 shadow-2xs" title="Arquivo sincronizado na nuvem">
-                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                                  <span>Sincronizado</span>
-                                </span>
-                              )}
-
-                              <span className="px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-slate-100 text-slate-700 border border-slate-200/80 shadow-2xs shrink-0">
-                                {doc.categoria}
-                              </span>
-                            </div>
-
-                            {/* Título: Nome do Documento / Critério com leitura ampla */}
-                            <h3 className="text-sm font-extrabold text-slate-900 leading-snug break-words">
-                              {doc.nome}
-                            </h3>
-
-                            {/* Propriedade: Nome da fazenda com ícone MapPin */}
-                            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                              <MapPin className="w-3.5 h-3.5 text-[#1B7547] shrink-0" />
-                              <span className="break-words">{doc.fazendaNome}</span>
-                            </div>
-
-                            {/* Linha de Detalhes: Origem e Data de Envio */}
-                            <div className="flex flex-wrap items-center justify-between text-[11px] text-slate-500 font-medium gap-2 pt-2 border-t border-slate-100">
-                              <span className="inline-flex items-center gap-1">
-                                <span className="text-slate-400">Origem:</span>
-                                <span className="font-semibold text-slate-700">{doc.origem || 'Auditoria In Loco'}</span>
-                              </span>
-                              <span className="inline-flex items-center gap-1">
-                                <span className="text-slate-400">Envio:</span>
-                                <span className="font-semibold text-slate-700 whitespace-nowrap">
-                                  {formatUltimaAlteracao(doc.data).fullDate} às {formatUltimaAlteracao(doc.data).timeStr}
-                                </span>
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Ação: Botão Ver Imagem ou Abrir PDF com min 44px de toque */}
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEvidencia(doc.arquivo_url)}
-                            className="w-full min-h-[44px] py-2.5 px-4 bg-emerald-50 hover:bg-emerald-100 active:bg-emerald-200 text-[#1B7547] border border-emerald-200/70 rounded-xl font-extrabold text-xs transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer shadow-2xs mt-1"
-                          >
-                            {isPdf ? (
-                              <>
-                                <FileText className="w-4 h-4 text-[#1B7547] shrink-0" />
-                                <span>Abrir PDF</span>
-                              </>
-                            ) : (
-                              <>
-                                <ImageIcon className="w-4 h-4 text-[#1B7547] shrink-0" />
-                                <span>Ver Imagem</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* MODO TABELA (Desktop / Forçado por seletor) */}
-              {(docViewMode === 'table' || docViewMode === 'auto') && (
-                <div className={docViewMode === 'table' ? 'block' : 'hidden md:block'}>
-                  {docViewMode === 'table' && (
-                    <div className="md:hidden px-4 py-2 bg-slate-50 border-b border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
-                      <span>Deslize horizontalmente para ver todas as colunas</span>
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 animate-pulse" />
-                    </div>
-                  )}
-                  <div className="overflow-x-auto p-2 scrollbar-thin scrollbar-thumb-slate-200 scrollbar-track-transparent">
-                    <table className="w-full text-left text-xs font-medium">
-                      <thead className="bg-slate-50 border-b border-slate-100 text-slate-500 font-extrabold text-[10px] uppercase tracking-wider">
-                        <tr>
-                          <th className="px-6 py-4">Documento / Critério</th>
-                          <th className="px-6 py-4">Propriedade</th>
-                          <th className="px-6 py-4">Categoria</th>
-                          <th className="px-6 py-4">Origem</th>
-                          <th className="px-6 py-4">Data Envio</th>
-                          <th className="px-6 py-4 text-center">Arquivo</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {filteredDocs.map((doc) => {
-                          const isPdf = !!doc.arquivo_url?.toLowerCase().includes('.pdf');
-                          const isPending = !!doc.isLocalPending;
-                          const isFailed = !!doc.hasError || (isPending && (connectionState as string) === 'FAILED');
-
-                          return (
-                            <tr key={doc.id} className="hover:bg-slate-50/80 transition-colors duration-200 group">
-                              <td className="px-6 py-4 text-slate-900 font-extrabold">
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-slate-900 font-extrabold leading-snug">{doc.nome}</span>
-                                  <div className="flex items-center gap-2">
-                                    {isFailed ? (
-                                      <div className="flex items-center gap-1.5">
-                                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-50 text-rose-800 border border-rose-300 shadow-2xs">
-                                          <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
-                                          <span>Falha no envio</span>
-                                        </span>
-                                        <button
-                                          type="button"
-                                          onClick={handleRetrySync}
-                                          disabled={isRetryingSync || isSyncing}
-                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold bg-rose-100 hover:bg-rose-200 text-rose-900 transition-colors disabled:opacity-50 cursor-pointer"
-                                          title="Tentar sincronizar novamente"
-                                        >
-                                          <RotateCw className={`w-2.5 h-2.5 ${(isRetryingSync || isSyncing) ? 'animate-spin' : ''}`} />
-                                          <span>Tentar novamente</span>
-                                        </button>
-                                      </div>
-                                    ) : isPending ? (
-                                      <div className="flex items-center gap-1.5">
-                                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs shrink-0" title="Evidência salva no aparelho. Aguardando sincronização com a nuvem.">
-                                          <Clock className="w-3 h-3 text-amber-700 animate-pulse" />
-                                          <span>Pendente no Celular</span>
-                                        </span>
-                                        {isOnline && (
-                                          <button
-                                            type="button"
-                                            onClick={handleRetrySync}
-                                            disabled={isRetryingSync || isSyncing}
-                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold bg-amber-200/80 hover:bg-amber-300 text-amber-950 transition-colors disabled:opacity-50 cursor-pointer"
-                                            title="Enviar agora para a nuvem"
-                                          >
-                                            <RotateCw className={`w-2.5 h-2.5 ${(isRetryingSync || isSyncing) ? 'animate-spin' : ''}`} />
-                                            <span>Enviar</span>
-                                          </button>
-                                        )}
-                                      </div>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-50 text-emerald-800 border border-emerald-200/80 shadow-2xs shrink-0" title="Arquivo sincronizado na nuvem">
-                                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                        <span>Sincronizado</span>
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </td>
-                              <td className="px-6 py-4 text-slate-700 font-bold">{doc.fazendaNome}</td>
-                              <td className="px-6 py-4">
-                                <span className="px-3 py-1 rounded-full text-[10px] font-extrabold uppercase bg-slate-100 text-slate-700 border border-slate-200/80 shadow-2xs">
-                                  {doc.categoria}
-                                </span>
-                              </td>
-                              <td className="px-6 py-4 text-slate-500 text-xs font-medium">{doc.origem}</td>
-                              <td className="px-6 py-4 text-slate-700 font-bold whitespace-nowrap">
-                                <span className="text-xs text-slate-800 font-extrabold">
-                                  {formatUltimaAlteracao(doc.data).fullDate} às {formatUltimaAlteracao(doc.data).timeStr}
-                                </span>
-                              </td>
-                              <td className="px-6 py-4 text-center">
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenEvidencia(doc.arquivo_url)}
-                                  className="group/btn inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#1B7547]/10 hover:bg-[#1B7547]/20 text-[#1B7547] rounded-xl text-xs font-extrabold transition-all duration-300 hover:scale-105 active:scale-95 cursor-pointer"
-                                >
-                                  {isPdf ? (
-                                    <>
-                                      <FileText className="w-3.5 h-3.5 text-[#1B7547] shrink-0 transition-transform group-hover/btn:scale-110 duration-300" />
-                                      <span>Abrir PDF</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <ImageIcon className="w-3.5 h-3.5 text-[#1B7547] shrink-0 transition-transform group-hover/btn:scale-110 duration-300" />
-                                      <span>Ver Imagem</span>
-                                    </>
-                                  )}
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </div>
+            {/* ====== TAB: DOCUMENTAÇÃO & EVIDÊNCIAS UNIFICADA ====== */}
+      <div className={activeTab === 'documentacao' ? 'block animate-fade-in-up duration-300' : 'hidden'}>
+        <DocumentsExplorer
+          role="tecnico"
+          badgeLabel="Repositório Técnico de Arquivos"
+          title="Histórico de Documentação & Evidências"
+          subtitle="Central de controle de laudos, licenças, CAR, fotos e comprovantes de conformidade RTRS das propriedades."
+          documentos={documentos}
+          propriedades={(() => {
+            const map = new Map<string, { id: string; nome_fazenda: string; nome_produtor?: string }>();
+            (properties || []).forEach((p: any) => {
+              if (p.id && p.nome_fazenda) {
+                map.set(p.id, { id: p.id, nome_fazenda: p.nome_fazenda, nome_produtor: p.nome_produtor });
+              }
+            });
+            (auditorias || []).forEach((a: any) => {
+              const p = Array.isArray(a.propriedades) ? a.propriedades[0] : a.propriedades;
+              const pId = a.propriedade_id || p?.id;
+              const pNome = p?.nome_fazenda || a.nome_fazenda;
+              if (pId && pNome && pNome !== 'Fazenda' && !map.has(pId)) {
+                map.set(pId, { id: pId, nome_fazenda: pNome, nome_produtor: p?.nome_produtor });
+              }
+            });
+            return Array.from(map.values());
+          })()}
+          loading={loadingDocs}
+          isOnline={isOnline}
+          isSyncing={isSyncing}
+          isRetryingSync={isRetryingSync}
+          onRetrySync={handleRetrySync}
+        />
       </div>
 
       {showQuestionario && activeAuditoria && (
-        <ModalErrorBoundary onClose={() => { setShowQuestionario(false); setSelectedAuditForDetail(null); }}>
+        <ModalErrorBoundary onClose={() => { showQuestionarioRef.current = false; setShowQuestionario(false); setSelectedAuditForDetail(null); }}>
           <QuestionarioRTRS 
             modo="auditoria"
             propriedadeNome={activeAuditoria.propriedades?.nome_fazenda || "Fazenda Sol Nascente"}
             onClose={() => {
+              showQuestionarioRef.current = false;
               setShowQuestionario(false);
               fetchAudits(true);
               fetchCollaborativeMapData();
@@ -4133,9 +3520,6 @@ export default function DashboardTecnico() {
             }}
             onComplete={() => {
               handleComplete(activeAuditoria.id);
-              fetchAudits(true);
-              fetchCollaborativeMapData();
-              fetchTechnicalDocuments();
             }}
             onSubmitted={(submittedId, newStatus) => {
               const nowIso = new Date().toISOString();
@@ -4154,231 +3538,23 @@ export default function DashboardTecnico() {
         </ModalErrorBoundary>
       )}
 
-      {/* Modal de Pendências */}
-      {selectedPropForPends && (
-        <Modal
-          isOpen={true}
-          onClose={() => setSelectedPropForPends(null)}
-          title={`Checklist de Pendências - ${selectedPropForPends.nome_fazenda}`}
-        >
-          <div className="space-y-4 max-h-[70vh] overflow-y-auto pr-1">
-            <div className="flex justify-between items-center border-b border-border pb-3">
-              <span className="text-xs text-muted-foreground font-semibold">
-                Exigências de Regularização
-              </span>
-              {!isNewPendFormOpen && (
-                <button
-                  onClick={() => setIsNewPendFormOpen(true)}
-                  className="flex items-center gap-1 text-[11px] bg-primary hover:bg-primary/90 text-primary-foreground px-2.5 py-1.5 rounded font-bold transition-all cursor-pointer"
-                >
-                  <Plus className="w-3 h-3" /> Nova Exigência
-                </button>
-              )}
-            </div>
-
-            {isNewPendFormOpen && (
-              <form onSubmit={handleAddPendency} className="p-3 bg-muted/40 border border-border rounded-xl space-y-3 animate-fade-in-down">
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Título da Exigência</label>
-                  <input
-                    required
-                    placeholder="Ex: Enviar comprovante de EPI"
-                    value={newPendData.titulo}
-                    onChange={e => setNewPendData({...newPendData, titulo: e.target.value})}
-                    className="w-full px-2.5 py-1.5 bg-background border border-input rounded-md text-xs focus:ring-1 focus:ring-primary focus:outline-none text-foreground"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Descrição detalhada</label>
-                  <textarea
-                    required
-                    rows={2}
-                    placeholder="Descreva o que o produtor precisa corrigir..."
-                    value={newPendData.descricao}
-                    onChange={e => setNewPendData({...newPendData, descricao: e.target.value})}
-                    className="w-full px-2.5 py-1.5 bg-background border border-input rounded-md text-xs focus:ring-1 focus:ring-primary focus:outline-none text-foreground"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Prazo Limite</label>
-                  <input
-                    type="date"
-                    min={new Date().toISOString().split('T')[0]}
-                    value={newPendData.prazo}
-                    onChange={e => setNewPendData({...newPendData, prazo: e.target.value})}
-                    className="w-full px-2.5 py-1.5 bg-background border border-input rounded-md text-xs focus:ring-1 focus:ring-primary focus:outline-none text-foreground"
-                  />
-                </div>
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsNewPendFormOpen(false)}
-                    className="px-2.5 py-1 bg-secondary text-secondary-foreground text-xs rounded font-medium hover:bg-secondary/80 cursor-pointer"
-                  >
-                    Cancelar
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-2.5 py-1 bg-primary text-primary-foreground text-xs rounded font-semibold hover:bg-primary/90 cursor-pointer"
-                  >
-                    Salvar Exigência
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {loadingPends ? (
-              <div className="flex justify-center py-8">
-                <Loader2 className="w-5 h-5 animate-spin text-primary" />
-              </div>
-            ) : propPendencias.length === 0 ? (
-              <div className="text-center py-8 text-muted-foreground text-xs font-medium border border-dashed border-border rounded-xl">
-                Nenhuma pendência cadastrada para esta propriedade.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {propPendencias.map(pend => (
-                  <div key={pend.id} className="p-4 bg-background border border-border rounded-xl space-y-2.5 relative group shadow-sm">
-                    <div className="flex justify-between items-start gap-2">
-                      <div className="space-y-2 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className={`text-[9px] font-bold px-2 py-0.5 rounded uppercase tracking-wider border ${
-                            pend.status === 'Pendente' ? 'bg-amber-100 text-amber-800 border-amber-200' :
-                            pend.status === 'Em Análise' ? 'bg-indigo-100 text-indigo-800 border-indigo-200' :
-                            'bg-emerald-100 text-emerald-800 border-emerald-200'
-                          }`}>
-                            {pend.status}
-                          </span>
-                          {pend.prazo && (
-                            <span className="text-[10px] text-muted-foreground flex items-center gap-0.5 font-medium">
-                              <Clock className="w-3 h-3" /> {new Date(pend.prazo).toLocaleDateString('pt-BR')}
-                            </span>
-                          )}
-                          {(() => {
-                            const label = getRemainingTimeLabel(pend.prazo, pend.status);
-                            if (!label) return null;
-                            return (
-                              <span className={`text-[9px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider ${label.className}`}>
-                                {label.text}
-                              </span>
-                            );
-                          })()}
-                        </div>
-                        <h4 className="font-bold text-foreground text-sm tracking-tight">{pend.titulo}</h4>
-                        <p className="text-xs text-muted-foreground leading-normal font-medium">{pend.descricao}</p>
-                        
-                        {pend.motivo_rejeicao && pend.status === 'Pendente' && (
-                          <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-xs text-amber-950 space-y-0.5 mt-2">
-                            <span className="font-bold text-amber-900 text-[11px] flex items-center gap-1">
-                              <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
-                              Motivo da Última Rejeição / Ajustes Solicitados:
-                            </span>
-                            <span className="italic text-amber-900 font-medium block pl-4">"{pend.motivo_rejeicao}"</span>
-                          </div>
-                        )}
-
-                        {pend.status === 'Pendente' && (
-                          <div className="pt-1">
-                            <button
-                              onClick={() => handleUpdatePendencyStatus(pend.id, 'Resolvida')}
-                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold rounded shadow-sm transition-all cursor-pointer"
-                            >
-                              Resolver Manualmente (In Loco)
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                      <button
-                        onClick={() => handleDeletePendency(pend.id)}
-                        className="p-1 text-muted-foreground hover:text-destructive rounded transition-colors shrink-0 opacity-0 group-hover:opacity-100 cursor-pointer"
-                        title="Deletar Pendência"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {(pend.status === 'Em Análise' || pend.status === 'Resolvida') && (
-                      <div className="p-3 bg-indigo-50/50 rounded-lg border border-indigo-100 space-y-2">
-                        <div className="text-[11px] font-bold text-indigo-950 uppercase tracking-wider">Solução Enviada pelo Produtor:</div>
-                        <p className="text-xs text-indigo-900 font-medium italic">"{pend.resolucao_descricao}"</p>
-                        {pend.evidencia_url && (
-                          <div className="text-xs">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEvidencia(pend.evidencia_url)}
-                              className="text-indigo-700 underline font-semibold hover:text-indigo-950 flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Eye className="w-4 h-4 text-indigo-600 shrink-0" />
-                              <span>Ver Evidência Anexada</span>
-                            </button>
-                          </div>
-                        )}
-
-                        {rejectingPendId === pend.id ? (
-                          <div className="p-3 bg-red-50/80 rounded-lg border border-red-200 space-y-2 mt-2">
-                            <div className="text-xs font-bold text-red-950 flex items-center gap-1">
-                              <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                              Descreva o motivo da rejeição / ajustes necessários:
-                            </div>
-                            <textarea
-                              rows={3}
-                              value={motivoRejeicaoText}
-                              onChange={e => setMotivoRejeicaoText(e.target.value)}
-                              placeholder="Ex: O comprovante enviado está ilegível. Favor anexar foto nítida do documento."
-                              className="w-full p-2 bg-background border border-input rounded-md text-xs focus:ring-1 focus:ring-destructive focus:outline-none text-foreground"
-                            />
-                            <div className="flex justify-end gap-2 pt-1">
-                              <button
-                                type="button"
-                                onClick={() => { setRejectingPendId(null); setMotivoRejeicaoText(''); }}
-                                className="px-2.5 py-1 bg-secondary text-secondary-foreground text-[10px] font-semibold rounded hover:bg-secondary/80 cursor-pointer"
-                              >
-                                Cancelar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleConfirmReject(pend.id)}
-                                className="px-2.5 py-1 bg-destructive hover:bg-destructive/90 text-white text-[10px] font-bold rounded shadow-sm transition-all cursor-pointer flex items-center gap-1"
-                              >
-                                <CheckCircle2 className="w-3 h-3" />
-                                Confirmar Rejeição & Reabrir
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="flex gap-2 pt-1.5 justify-end">
-                            <button
-                              onClick={() => { setRejectingPendId(pend.id); setMotivoRejeicaoText(''); }}
-                              className="px-2.5 py-1 bg-destructive/10 hover:bg-destructive/20 text-destructive text-[10px] font-bold rounded border border-destructive/20 transition-all cursor-pointer"
-                            >
-                              Rejeitar / Pedir Ajuste
-                            </button>
-                            <button
-                              onClick={() => handleUpdatePendencyStatus(pend.id, 'Resolvida')}
-                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold rounded shadow-sm transition-all cursor-pointer"
-                            >
-                              Aprovar & Regularizar
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-            <div className="flex justify-end pt-4 border-t border-border mt-6">
-              <button
-                type="button"
-                onClick={() => setSelectedPropForPends(null)}
-                className="px-4 py-2 font-medium text-sm rounded-md bg-secondary text-secondary-foreground hover:bg-secondary/80 transition-colors"
-              >
-                Fechar
-              </button>
-            </div>
-          </div>
-        </Modal>
-      )}
+      {/* Modal Unificado de Pendências */}
+      <PendenciasManagerModal
+        isOpen={!!selectedPropForPends}
+        propriedade={selectedPropForPends}
+        role="tecnico"
+        currentUserId={user?.id}
+        mockPendencias={mockPendencias}
+        onUpdateMockPendencias={setMockPendencias}
+        onPendenciasChanged={(propId, nextList) => {
+          const emAnaliseCount = nextList.filter((p) => p.status === 'Em Análise').length;
+          setPendenciasReviewByProp((prev) => ({
+            ...prev,
+            [propId]: emAnaliseCount,
+          }));
+        }}
+        onClose={() => setSelectedPropForPends(null)}
+      />
 
       {/* Modal Cadastrar Fazenda (Prospecção Completa) */}
       {showCreateFarmModal && (
@@ -4673,96 +3849,13 @@ export default function DashboardTecnico() {
         actionType="success"
       />
 
-      {/* Confirmação de Exclusão de Pendência */}
-      <ConfirmAction
-        isOpen={!!deletePendConfirmId}
-        onClose={() => setDeletePendConfirmId(null)}
-        onConfirm={executeDeletePendency}
-        title="Excluir Pendência"
-        description="Tem certeza que deseja remover esta pendência? Esta ação não pode ser desfeita."
-        confirmText="Excluir"
-        actionType="danger"
+      <EvidencePreviewModal
+        url={fotoAmpliada || pdfAmpliado}
+        onClose={() => {
+          setFotoAmpliada(null);
+          setPdfAmpliado(null);
+        }}
       />
-
-      {/* Modal Lightbox de Foto Ampliada em Portal z-[9999] */}
-      {fotoAmpliada && createPortal(
-        <div className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-fadeIn transition-all" onClick={() => setFotoAmpliada(null)}>
-          <div className="relative max-w-4xl max-h-[90vh] flex flex-col items-center bg-slate-900/90 p-4 rounded-3xl border border-slate-700 shadow-2xl" onClick={e => e.stopPropagation()}>
-            <button 
-              type="button" 
-              onClick={() => setFotoAmpliada(null)} 
-              className="absolute -top-3 -right-3 text-white bg-slate-800 hover:bg-slate-700 p-2 rounded-full transition-all cursor-pointer shadow-xl border border-slate-600 z-10"
-              title="Fechar"
-            >
-              <X className="w-5 h-5" />
-            </button>
-
-            <div className="relative max-h-[75vh] overflow-hidden rounded-2xl flex items-center justify-center bg-slate-950">
-              <img 
-                src={fotoAmpliada} 
-                alt="Evidência Ampliada" 
-                onError={(e) => {
-                  console.warn('Erro ao renderizar imagem ampliada:', fotoAmpliada);
-                }}
-                className="max-w-full max-h-[75vh] object-contain rounded-xl" 
-              />
-            </div>
-
-            <div className="mt-3 flex items-center justify-between w-full px-2 gap-4">
-              <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                Evidência Comprovatória de Conformidade
-              </span>
-              {fotoAmpliada.startsWith('http') && !fotoAmpliada.includes('data:image/svg') && (
-                <a 
-                  href={fotoAmpliada} 
-                  target="_blank" 
-                  rel="noreferrer" 
-                  className="text-xs text-emerald-400 hover:text-white underline font-bold flex items-center gap-1 bg-white/10 px-3 py-1.5 rounded-full border border-white/10 transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Abrir em nova guia</span>
-                </a>
-              )}
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-
-      {/* Modal Viewer de PDF em Portal z-[9999] */}
-      {pdfAmpliado && createPortal(
-        <div className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-fadeIn" onClick={() => setPdfAmpliado(null)}>
-          <div className="relative w-full max-w-5xl h-[88vh] flex flex-col bg-slate-900 rounded-3xl overflow-hidden border border-slate-700 shadow-2xl" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between px-6 py-4 bg-slate-800 border-b border-slate-700 text-white">
-              <div className="flex items-center gap-2">
-                <FileText className="w-5 h-5 text-emerald-400" />
-                <span className="font-extrabold text-sm">Visualizador de Documento Evidência PDF</span>
-              </div>
-              <div className="flex items-center gap-3">
-                <a
-                  href={pdfAmpliado}
-                  download="evidencia-documento.pdf"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold transition-all flex items-center gap-1.5 shadow-sm"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Baixar PDF</span>
-                </a>
-                <button type="button" onClick={() => setPdfAmpliado(null)} className="text-slate-400 hover:text-white p-1.5 rounded-full hover:bg-slate-700 transition-colors cursor-pointer">
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 w-full h-full bg-slate-950">
-              <iframe src={pdfAmpliado} className="w-full h-full border-none" title="Documento PDF" />
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-
 
     </div>
   );

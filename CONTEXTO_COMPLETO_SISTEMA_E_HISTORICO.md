@@ -1,149 +1,99 @@
-# DOCUMENTO DE CONTEXTO TÉCNICO E HISTÓRICO DE DESENVOLVIMENTO
+# DOCUMENTO DE CONTEXTO TÉCNICO E HISTÓRICO DO SISTEMA
+
 **Projeto:** MS Sustentável (APROSOJA/MS)  
-**Destinatário:** Agentes de Inteligência Artificial / Desenvolvedores  
-**Data:** 25 de Agosto de 2026  
-**Repositório Base:** `MS_SUS_APROSOJA` (Branch `main`)
+**Destinatário:** Equipe Técnica, DevOps e Agentes de IA  
+**Última Atualização:** Novembro de 2026  
+**Repositório GitHub:** `edduardoamorim/MS_SUS_APROSOJA` (Branch `main`)  
+**Hospedagem Frontend:** Vercel (`Root Directory: frontend`)  
+**Backend:** Supabase Cloud (PostgreSQL 17 + PostGIS + Auth + Storage + Edge Functions)
+
+> Para o dossiê modular completo, consulte a pasta [`contexto/`](./contexto/) (guias `01` a `06`) indexada no [`README.md`](./README.md).
 
 ---
 
-## 1. VISÃO GERAL DO SISTEMA
+## 1. VISÃO GERAL E PERFIS DO SISTEMA
 
-O **MS Sustentável** é uma plataforma desenvolvida para a **APROSOJA/MS** voltada à gestão de conformidade socioambiental e preparação de propriedades rurais de Mato Grosso do Sul para a **Certificação RTRS (Round Table on Responsible Soy)** e outros padrões de sustentabilidade.
+O **MS Sustentável** é a plataforma web/PWA da **APROSOJA/MS** para gestão de conformidade socioambiental, georreferenciamento fundiário (CAR/SIGEF) e preparação de fazendas de Mato Grosso do Sul para a **Certificação RTRS (Round Table on Responsible Soy)** nas três etapas do programa: **1. Prospecção**, **2. Auditoria Prévia** e **3. Auditoria Oficial / Certificação**.
 
-### Perfis de Usuário na Plataforma:
-1. **Gestor:** Administra técnicos, questionários, relatórios, documentações e liberações.
-2. **Técnico de Campo:** Realiza vistorias presenciais (*Auditoria In Loco*), preenche os 115 critérios da matriz RTRS, anexa evidências fotográficas/documentais e cria apontamentos de não conformidade (*Pendências de Regularização*).
-3. **Produtor Rural:** Acompanha o status das fazendas, realiza a *Autoavaliação RTRS*, envia documentos e resolve pendências anexando comprovantes.
-
----
-
-## 2. ARQUITETURA DE BANCO DE DADOS & SUPABASE CLOUD
-
-O frontend conecta-se à nuvem do **Supabase Cloud** (projeto `bosbmfnzhjdtirhitgig.supabase.co`). Há também um espelho local configurado em `supabase/` (Docker PostgreSQL porta `54322`, Studio porta `54323`).
-
-### 2.1. Configuração do Cliente Supabase (`frontend/src/lib/supabase.ts`)
-- O client extrai dinamicamente o `ref` do projeto através do payload JWT da `VITE_SUPABASE_ANON_KEY` se a URL não for fornecida explicitamente, garantindo conexão transparente tanto em ambiente local quanto em produção (Vercel).
-
-### 2.2. Estrutura Exata das Tabelas no PostgreSQL:
-
-#### A. `public.propriedades` (6 fazendas cadastradas)
-- **Colunas:** `id (UUID, PK)`, `produtor_id`, `nome_fazenda (TEXT)`, `nome_produtor (TEXT)`, `codigo_car (TEXT)`, `codigo_sigef (TEXT)`, `origem_cadastro (TEXT)`, `municipio (TEXT)`, `geom (GEOMETRY)`, `created_at`, `updated_at`.
-- **Fazendas Ativas:** FAZENDA CÁCERES, Fazenda Santa Virgínia, FAZENDA CAMPANÁRIO - Área 06, Fazenda teste chapadao, FAZENDA TRÊS IRMÃOS, FAZENDA RIO VERDE.
-- **Atenção:** A coluna `status_certificacao` NÃO existe nesta tabela (o status é derivado da tabela `auditorias`).
-
-#### B. `public.auditorias` (15 auditorias cadastradas)
-- **Colunas:** `id (UUID, PK)`, `propriedade_id (UUID, FK -> propriedades.id)`, `tecnico_responsavel_id (UUID/TEXT)`, `data_agendamento (TIMESTAMPTZ)`, `status (TEXT)`, `created_at`, `updated_at`.
-- **Status possíveis:** `'Autoavaliação'`, `'Visita de Campo'`, `'Em Andamento'`, `'Em Análise'`, `'Aguardando Aprovação'`, `'Acompanhamento'`, `'Certificada'`.
-- **Atenção:** A coluna `data_realizacao` NÃO existe nesta tabela. Utiliza-se `updated_at` / `data_agendamento`.
-
-#### C. `public.perguntas_rtrs` (115 indicadores oficiais)
-- **Colunas:** `id (UUID, PK)`, `secao (TEXT)`, `numero_criterio (TEXT)`, `enunciado (TEXT)`, `criterio (TEXT)`, `ponderacao (TEXT)`, `orientacao (TEXT)`, `interpretacao_nacional (TEXT)`, `ativo (BOOLEAN)`, `ordem (INT)`, `created_at`.
-- **Princípios RTRS (5 Princípios):**
-  1. *Princípio 1: Cumprimento da Legislação e Boas Práticas Empresariais* (7 critérios: 1.1.1 a 1.2.3)
-  2. *Princípio 2: Relações Trabalhistas e Condições de Trabalho* (34 critérios)
-  3. *Princípio 3: Relações com a Comunidade* (10 critérios)
-  4. *Princípio 4: Responsabilidade Ambiental* (23 critérios)
-  5. *Princípio 5: Boas Práticas Agrícolas* (41 critérios)
-
-#### D. `public.respostas_auditoria` (Tabela de Respostas e Evidências)
-- **Colunas:** 
-  - `id (UUID, PK)`
-  - `auditoria_id (UUID, FK -> auditorias.id)`
-  - `pergunta_id (UUID, FK -> perguntas_rtrs.id)`
-  - `conforme (BOOLEAN)`
-  - `observacoes (TEXT)` ⚠️ **CRÍTICO: O nome da coluna é `observacoes` (PLURAL), NÃO `observacao`!**
-  - `evidencia_url (TEXT)` (Armazena URL pública ou Data URL em Base64 da foto anexada)
-  - `created_at`, `updated_at`
-- **Constraint de unicidade:** `(auditoria_id, pergunta_id)` para operações de `upsert`.
-
-#### E. `public.pendencias` (Checklist de Não Conformidades)
-- **Colunas:** `id (UUID, PK)`, `propriedade_id (UUID)`, `auditoria_id (UUID)`, `titulo (TEXT)`, `descricao (TEXT)`, `status (TEXT: 'Pendente', 'Em Análise', 'Resolvida')`, `prazo (DATE)`, `evidencia_url (TEXT)`, `resolucao_descricao (TEXT)`, `motivo_rejeicao (TEXT)`, `criado_por (UUID)`, `created_at`, `updated_at`.
+### Perfis Operacionais (RBAC real via `public.perfis` + RLS `RESTRICTIVE`)
+1. **Gestor (`gestor`)**: Painel executivo com 7 módulos (`Visão Geral`, `Usuários`, `Propriedades`, `Auditorias`, `Mapa Interativo`, `Documentos`, `Questionários RTRS`), deliberação executiva de vistorias, homologação de certificação e geração de links administrativos de redefinição de senha.
+2. **Técnico de Campo (`tecnico`)**: Portal de campo com prospecção rápida de fazendas, vistoria dos **115 critérios RTRS** com suporte **Offline-First (PWA + Dexie/IndexedDB)**, anexação/remoção segura de evidências, gestão de pendências, mapa georreferenciado e emissão de PDF oficial.
+3. **Produtor Rural (`produtor`)**: Portal com onboarding guiado, autoavaliação RTRS, acompanhamento do score de conformidade, resolução de pendências com envio de comprovantes e acesso à central documental da propriedade.
 
 ---
 
-## 3. MATRIZ OFICIAL RTRS & REGRAS DE NEGÓCIO
+## 2. ARQUITETURA ATUAL DO FRONTEND (`frontend/`)
 
-### 3.1. Arquivo Mestre
-- Os 115 critérios oficiais foram extraídos da planilha matriz [`base_doc_RTRS/Certificação RTRS.xlsx`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/base_doc_RTRS/Certifica%C3%A7%C3%A3o%20RTRS.xlsx) e compilados em [`base_doc_RTRS/rtrs_questions.json`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/base_doc_RTRS/rtrs_questions.json).
-
-### 3.2. Critério 5.5.1 (Registro de Aplicações de Agroquímicos)
-Subdividido estritamente em 5 sub-itens com ponderações individuais:
-- `5.5.1.a`: *"a) os produtos comprados e aplicados, as quantidades e as datas;"* (`Imediata`)
-- `5.5.1.b`: *"b) a identificação da área onde a aplicação foi realizada;"* (`Imediata`)
-- `5.5.1.c`: *"c) os nomes das pessoas que fizeram a preparação dos produtos e a aplicação em campo;"* (`Curto prazo`)
-- `5.5.1.d`: *"d) a identificação do equipamento de aplicação utilizado;"* (`Curto prazo`)
-- `5.5.1.e`: *"e) as condições meteorológicas durante a aplicação."* (`Médio prazo`)
-- **Interpretação Nacional 5.5.1:** *"5.5.1 Levar em conta a escala e o contexto, especialmente nas fazendas de pequeno porte."*
-
-### 3.3. Orientações Nacionais do Brasil (Formato e Parser)
-- No banco de dados, o campo `orientacao` armazena de forma estruturada:
-  ```text
-  [INTERPRETAÇÃO NACIONAL - BRASIL]
-  Texto com as leis e instruções específicas para produtores do Brasil.
-
-  [DIRETRIZES GERAIS]
-  Texto com as diretrizes e procedimentos padrão de auditoria internacional RTRS.
-  ```
-- O frontend utiliza a função `parseOrientacoes(orientacao, interpretacao_nacional)` em [`QuestionarioRTRS.tsx`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/components/auditoria/QuestionarioRTRS.tsx) e [`GestorQuestionarios.tsx`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/pages/gestor/GestorQuestionarios.tsx) para separar dinamicamente os dois blocos em cards estilizados distintos.
-- **Design do Botão:** O botão do acordeão exibe de forma limpa `VER ORIENTAÇÃO / DIRETRIZES` (sem badges extras no cabeçalho, a pedido do usuário).
+- **Stack:** React 19.2, TypeScript 5.9, Vite 8, Tailwind CSS v4, React Router DOM v7, Leaflet 1.9 + React-Leaflet 5, Dexie v4 (IndexedDB), `vite-plugin-pwa` (Workbox), jsPDF + jspdf-autotable, Lucide React e Recharts.
+- **Arquitetura Unificada (Frentes 1–5 concluídas):**
+  - **Cálculo Canônico de Score:** [`frontend/src/lib/rtrsScoreUtils.ts`](frontend/src/lib/rtrsScoreUtils.ts) — fonte única de verdade para os 115 critérios ativos (`ativo !== false`), garantindo **100% de paridade numérica** entre Técnico, Gestor, Produtor e relatório PDF.
+  - **Shell e Modais Unificados de Auditoria:**
+    - [`AuditWorkspaceShell.tsx`](frontend/src/components/auditoria/AuditWorkspaceShell.tsx)
+    - [`AuditUnifiedInspectionModal.tsx`](frontend/src/components/auditoria/AuditUnifiedInspectionModal.tsx)
+    - [`AuditReadOnlyCriteriosList.tsx`](frontend/src/components/auditoria/AuditReadOnlyCriteriosList.tsx)
+    - [`AuditFichaSummaryView.tsx`](frontend/src/components/auditoria/AuditFichaSummaryView.tsx)
+    - [`QuestionarioRTRS.tsx`](frontend/src/components/auditoria/QuestionarioRTRS.tsx) (submissão em lote único + tombstones de evidência + sincronização offline)
+    - [`RevisaoAuditoria.tsx`](frontend/src/components/auditoria/RevisaoAuditoria.tsx) e [`AuditDetailModal.tsx`](frontend/src/components/auditoria/AuditDetailModal.tsx)
+  - **Componentes Compartilhados Transversais:**
+    - [`EvidencePreviewModal.tsx`](frontend/src/components/ui/EvidencePreviewModal.tsx) (Lightbox unificado de imagens e PDFs)
+    - [`DocumentsExplorer.tsx`](frontend/src/components/documentos/DocumentsExplorer.tsx) (Central documental reutilizada pelos 3 perfis)
+    - [`PendenciasManagerModal.tsx`](frontend/src/components/pendencias/PendenciasManagerModal.tsx) (Gestão completa de não conformidades + `PendenciaStatusBadge`)
+    - [`PageHeader.tsx`](frontend/src/components/ui/PageHeader.tsx) e [`BaseLayout.tsx`](frontend/src/components/layout/BaseLayout.tsx)
+  - **Motor Offline-First (2PC):** [`offlineDb.ts`](frontend/src/lib/offlineDb.ts), [`syncEngine.ts`](frontend/src/services/syncEngine.ts), [`precacheService.ts`](frontend/src/services/precacheService.ts) e [`useNetworkStatus.ts`](frontend/src/hooks/useNetworkStatus.ts) (9 stores Dexie v4).
+  - **Motor de Relatório PDF Oficial RTRS:** [`frontend/src/lib/pdf/`](frontend/src/lib/pdf/) (capa, panorama de conformidade, matriz de prazos, critérios detalhados e área de assinaturas).
 
 ---
 
-## 4. PROBLEMAS DIAGNOSTICADOS E SOLUÇÕES APLICADAS
+## 3. BANCO DE DADOS REAL NO SUPABASE CLOUD (INTROSPECÇÃO VERIFICADA)
 
-### ❌ Problema 1: "Nenhum critério nesta seção" no Questionário do Técnico
-- **Causa:** A query no `fetchPerguntas` executava `.select('id, secao, ..., interpretacao_nacional, ativo')`. Como a coluna `interpretacao_nacional` não constava no schema cache do PostgREST do Supabase Cloud, a API retornava erro `42703 (column does not exist)` e `data: null`, fazendo com que nenhuma pergunta fosse exibida.
-- **Solução:** A busca foi unificada para `.select('*')` (idêntico ao painel do Gestor). O parser `parseOrientacoes()` extrai a interpretação nacional do texto estruturado de forma resiliente tanto na nuvem quanto localmente.
+O cliente [`frontend/src/lib/supabase.ts`](frontend/src/lib/supabase.ts) conecta-se ao projeto do Supabase Cloud (`https://<project-ref>.supabase.co`) via `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` (com extração automática do `ref` a partir do JWT quando necessário, e fallback para `http://127.0.0.1:54321` apenas em dev sem variáveis).
 
-### ❌ Problema 2: Barra de Progresso marcando "1%" ou "5%" com 0 critérios preenchidos
-- **Causa:** O cálculo do progresso global somava `Object.values(respostas).length`. Quando as perguntas foram re-semeadas com novos UUIDs, o `localStorage` do navegador do usuário mantinha chaves com UUIDs antigos (órfãos). Na tela, as perguntas atuais apareciam desmarcadas (`0/7`), mas o cálculo somava os itens órfãos do cache, resultando em `1 / 115 = 1%`.
-- **Solução:** 
-  1. O cálculo de progresso foi reescrito para consultar exclusivamente as perguntas ativas na tela:
-     ```tsx
-     const totalRespondidas = perguntas.filter(p => {
-       const r = respostas[p.id];
-       return r && r.conforme !== null && r.conforme !== undefined;
-     }).length;
-     const percentualConcluido = totalPerguntas > 0 ? Math.round((totalRespondidas / totalPerguntas) * 100) : 0;
-     ```
-  2. Implementada limpeza e reconciliação automática de rascunhos órfãos no carregamento de `perguntas`.
+### 3.1. Tabelas Ativas no Schema `public` (9 Tabelas de Domínio + PostGIS)
 
-### ❌ Problema 3: Respostas não persistindo no Banco de Dados
-- **Causa:** A tabela `respostas_auditoria` do Supabase Cloud possui a coluna `observacoes` (plural). O frontend enviava `observacao` (singular) no payload do `upsert`, causando erro `PGRST204 (400 Bad Request: column 'observacao' does not exist)`.
-- **Solução:** 
-  1. Corrigidos todos os payloads de `upsert` e `select` para utilizar estritamente a coluna `observacoes`.
-  2. Implementada **auto-persistência em tempo real**: toda vez que o usuário clica em "Sim, Conforme", "Não Conforme" ou digita uma observação, o sistema grava automaticamente no Supabase em segundo plano via `upsert`.
-  3. Adicionado `propriedadeId={activeAuditoria.propriedade_id || activeAuditoria.propriedades?.id}` no [DashboardTecnico.tsx](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/pages/tecnico/DashboardTecnico.tsx) para garantir vínculo perfeito da fazenda.
+Todas as 9 tabelas de domínio possuem **RLS habilitado (`rls_enabled = true`)** e **46 políticas ativas** com camada **`AS RESTRICTIVE`** (migration `045_enforce_role_rls_policies.sql`):
 
-### ❌ Problema 4: Evidências/Imagens anexadas sumindo
-- **Causa:** 
-  - Quando o upload para o bucket do Supabase Storage falhava (buckets não criados ou sem permissão pública), o código antigo gerava uma URL fictícia (`https://supabase.local/storage/...`). Em produção, esse link quebrava (404) e a imagem desaparecia.
-  - Apenas as fotos de *Pendências* permaneciam visíveis porque eram armazenadas como **Base64 Data URL** (`data:image/jpeg;base64,...`) gravadas diretamente no texto do banco.
-- **Solução Blindada:**
-  1. No [QuestionarioRTRS.tsx](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/components/auditoria/QuestionarioRTRS.tsx), caso o storage não esteja acessível, a imagem capturada da câmera ou enviada por arquivo é convertida via `FileReader` para **Base64 Data URL** de alta resolução e gravada diretamente na coluna `evidencia_url` de `respostas_auditoria`.
-  2. A imagem fica permanentemente gravada no próprio PostgreSQL: **nunca mais expira, nunca dá erro 404 e abre instantaneamente**.
-  3. A aba `Histórico de Documentação & Evidências` do [DashboardTecnico.tsx](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/pages/tecnico/DashboardTecnico.tsx) busca diretamente de `respostas_auditoria` e `pendencias`, exibindo todos os laudos e fotos com visualizador Lightbox integrado.
+1. **`perfis`**: `id`, `email`, `nome_completo`, `role` (`gestor` | `tecnico` | `produtor`), `telefone`, `whatsapp`, `cpf_cnpj`, `status` (`Ativo` | `Inativo`), `onboarding_concluido`, `onboarding_etapa`, `created_at`, `updated_at`. *(Trigger `protect_perfis_sensitive_fields` protege `role` e `status`).*
+2. **`propriedades`**: `id`, `produtor_id`, `tecnico_id`, `nome_fazenda`, `nome_produtor`, `codigo_car`, `codigo_sigef`, `origem_cadastro`, `municipio`, `area_soja_ha`, `etapa` (`Prospecção` | `Auditoria Prévia` | `Auditoria Oficial`), `geom` (`GEOMETRY`), `created_at`, `updated_at`. *(Trigger `protect_propriedades_privileged_fields` protege `etapa`, `tecnico_id`, `produtor_id`).*
+3. **`auditorias`**: `id`, `propriedade_id`, `tecnico_responsavel_id`, `data_agendamento`, `status` (`Autoavaliação`, `Visita de Campo`, `Em Andamento`, `Em Análise`, `Aguardando Aprovação`, `Acompanhamento`, `Certificada`), `etapa`, `created_at`, `updated_at`. *(Não possui `data_realizacao`; usa `updated_at`/`data_agendamento`).*
+4. **`perguntas_rtrs`**: **115 critérios oficiais ativos** distribuídos nos 5 Princípios RTRS (`secao`, `numero_criterio`, `enunciado`, `criterio`, `ponderacao`, `orientacao`, `interpretacao_nacional`, `ativo`, `ordem`).
+5. **`respostas_auditoria`**: `id`, `auditoria_id`, `pergunta_id`, `conforme`, `nao_se_aplica`, `observacoes` ⚠️ *(PLURAL, nunca `observacao`)*, `evidencia_url`, `created_at`, `updated_at`. Constraint única `(auditoria_id, pergunta_id)`.
+6. **`pendencias`**: `id`, `propriedade_id`, `auditoria_id`, `titulo`, `descricao`, `status` (`Pendente` | `Em Análise` | `Resolvida`), `prazo`, `evidencia_url`, `resolucao_descricao`, `motivo_rejeicao`, `criado_por`, `tecnico_id`, `created_at`, `updated_at`.
+7. **`documentos_propriedade`**: Repositório documental por fazenda (`propriedade_id`, `nome`, `categoria`, `arquivo_url`, `uploaded_by`, timestamps).
+8. **`imoveis_car`** (33 colunas geométricas/ambientais) e **`imoveis_sigef`** (16 colunas fundiárias): Bases geográficas PostGIS de Mato Grosso do Sul.
+9. **`spatial_ref_sys`**: Tabela do PostGIS com acesso de API revogado (`047_revoke_api_spatial_ref_sys.sql`).
+
+> **Nota sobre tabelas futuras (`032_etapa1_novas_tabelas_rls.sql`):** As tabelas `prospectos`, `producao_credito`, `grupos_propriedades`, `propriedades_grupos`, `modelos_documentos` e `aceite_termos` existem nas migrations locais, mas **ainda não foram aplicadas no Supabase Cloud**.
+
+### 3.2. Storage, RPCs e Edge Functions no Cloud
+- **Buckets Storage:** `evidencias` (principal), `documentos-e-midias` (fallback), `auditoria-evidencias` (legado).
+- **RPCs Ativas (`SECURITY DEFINER`):** `get_my_role`, `is_active_user`, `check_email_exists`, `check_recovery_eligibility`, `reconciliar_perfil_produtor`, `cadastrar_prospeccao_completa`, `cleanup_duplicate_perfis`, `rls_auto_enable`.
+- **Edge Function Ativa no Cloud:** `send-reset-password` (valida Bearer JWT + `role = 'gestor'` + `status != 'Inativo'` antes de emitir `action_link` via `auth.admin.generateLink`). Funções apenas locais em `supabase/functions/`: `invite-user`, `send-interest-email`, `upload-to-gdrive`.
 
 ---
 
-## 5. REGRAS CRÍTICAS DE CONDUTA E FLUXO GIT
+## 4. MATRIZ OFICIAL RTRS (115 CRITÉRIOS)
 
-1. ⚠️ **REGRA DE OURO DO GIT:**
-   - **NUNCA, JAMAIS executar `git commit` sem solicitação explícita do usuário.**
-   - Quando o usuário autorizar/pedir o commit: **SEMPRE executar `git push origin main` logo em seguida.**
-2. 🔒 **CONFIDENCIALIDADE E SEGURANÇA:**
-   - NUNCA ler, abrir, editar, registrar em log ou exibir arquivos `.env` (`.env`, `.env.local`, `.env.production`).
-   - NUNCA exibir chaves secretas ou credenciais em comentários ou chats.
-3. 🧪 **VERIFICAÇÃO DE BUILD:**
-   - Sempre validar as alterações de código executando `npm.cmd run build` na pasta `frontend/` (garantindo 0 erros de TypeScript e compilação).
+- **Fonte Mestre:** [`base_doc_RTRS/Certificação RTRS.xlsx`](base_doc_RTRS/Certifica%C3%A7%C3%A3o%20RTRS.xlsx) → [`base_doc_RTRS/rtrs_questions.json`](base_doc_RTRS/rtrs_questions.json) → [`supabase/seed_rtrs.sql`](supabase/seed_rtrs.sql).
+- **Distribuição por Princípio:** P1 Legislação (`7`), P2 Trabalhista (`34`), P3 Comunidade (`10`), P4 Meio Ambiente (`23`), P5 Boas Práticas (`41`) = **115 critérios**.
+- **Sub-itens 5.5.1 (`a`–`e`):** Mantidos individualizados com ponderações próprias (`Imediata` para `a`/`b`, `Curto prazo` para `c`/`d`, `Médio prazo` para `e`).
+- **Orientações Nacionais:** Parseadas dinamicamente por `parseOrientacoes()` separando `[INTERPRETAÇÃO NACIONAL - BRASIL]` e `[DIRETRIZES GERAIS]`.
 
 ---
 
-## 6. MAPA DOS PRINCIPAIS ARQUIVOS DO PROJETO
+## 5. PUBLICAÇÃO ONLINE (GITHUB → VERCEL → SUPABASE)
 
-- [`frontend/src/components/auditoria/QuestionarioRTRS.tsx`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/components/auditoria/QuestionarioRTRS.tsx): Componente principal do questionário de 115 itens, com auto-persistência, upload base64 blindado, abas por princípio e cálculo de conformidade.
-- [`frontend/src/pages/tecnico/DashboardTecnico.tsx`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/pages/tecnico/DashboardTecnico.tsx): Portal do técnico de campo (Mapa, Auditorias e Histórico de Documentos & Evidências).
-- [`frontend/src/pages/gestor/GestorQuestionarios.tsx`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/pages/gestor/GestorQuestionarios.tsx): Gestão da matriz RTRS, edição e cadastro de novos critérios com interpretação nacional.
-- [`frontend/src/pages/produtor/DashboardProdutor.tsx`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/frontend/src/pages/produtor/DashboardProdutor.tsx): Portal do produtor rural (Autoavaliação e regularização de pendências).
-- [`base_doc_RTRS/rtrs_questions.json`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/base_doc_RTRS/rtrs_questions.json): Base mestre dos 115 indicadores oficiais.
-- [`supabase/seed_rtrs.sql`](file:///c:/Users/antonio.amorim/Documents/MS_SUS/_atualizado/supabase/seed_rtrs.sql): Script SQL para seed local dos 115 indicadores.
+Consulte o manual completo em [`contexto/06_deploy_github_vercel_e_supabase.md`](contexto/06_deploy_github_vercel_e_supabase.md). Resumo executivo:
+
+1. **Validação:** Rodar `npm.cmd --prefix frontend run build` e garantir 0 erros de TypeScript/Vite.
+2. **GitHub:** Fazer commit limpo (excluindo `.env*` e temporários do Office `~$*` / `~WRL*.tmp`) e dar `git push origin main` para `edduardoamorim/MS_SUS_APROSOJA`.
+3. **Vercel:** Dispara build automático a partir de **`Root Directory: frontend`**, publica `dist/` com SPA rewrites ([`frontend/vercel.json`](frontend/vercel.json)) e exige `VITE_SUPABASE_URL` + `VITE_SUPABASE_ANON_KEY` nas Environment Variables.
+4. **Supabase Auth:** Manter `https://<dominio-vercel>/redefinir-senha` e `https://<dominio-vercel>/**` cadastrados em *Authentication → URL Configuration*.
+
+---
+
+## 6. REGRAS CRÍTICAS DE CONDUTA E GOVERNANÇA
+
+1. **Fluxo Git:** Nunca executar `git commit` ou `git push` sem autorização explícita do usuário; após autorizado, validar build e enviar à `origin/main`.
+2. **Segurança e `.env` (`.agents/AGENTS.md`):** Nunca ler, abrir, exibir, logar ou versionar arquivos `.env*`, senhas, tokens JWT ou chaves de API.
+3. **Integridade de Dados no Cloud:** Preferir migrations estritamente aditivas e nunca executar comandos destrutivos (`DROP`/`DELETE`/`TRUNCATE`) no banco em produção sem autorização explícita.
+4. **Paridade de Score e UI:** Qualquer ajuste em métricas RTRS deve ser feito exclusivamente em [`rtrsScoreUtils.ts`](frontend/src/lib/rtrsScoreUtils.ts) e nos componentes compartilhados de auditoria/documentos/pendências.

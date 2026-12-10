@@ -104,9 +104,6 @@ export default function OnboardingQuestionarioModal({ isOpen, onComplete, onClos
     setSubmitting(true);
     const alerts = calculateAlerts();
 
-    // 1. Marcar flag no localStorage imediatamente para evitar que o modal reabra ou trave a tela
-    localStorage.setItem('ms_onboarding_completed', 'true');
-
     try {
       let user: any = null;
       try {
@@ -145,34 +142,33 @@ export default function OnboardingQuestionarioModal({ isOpen, onComplete, onClos
           console.warn('Aviso perfis update:', e);
         }
 
-        // 4. Se houver alertas críticos (como EPI parcial ou depósito), criar pendências automáticas no sistema
+        // 4. Se houver alertas críticos (como EPI parcial ou depósito), sincronizar pendências via upsert (sem duplicar)
         if (answers.q5_alojamento_epi === 'parcialmente' || answers.q6_deposito_defensivos === 'nao_adequado') {
           try {
-            const { data: props } = await supabase.from('propriedades').select('id').eq('produtor_id', user.id).limit(1);
-            const propId = props?.[0]?.id;
-
-            if (propId) {
+            const { data: props } = await supabase.from('propriedades').select('id').eq('produtor_id', user.id);
+            for (const prop of props || []) {
+              if (!prop?.id) continue;
               if (answers.q5_alojamento_epi === 'parcialmente') {
-                await supabase.from('pendencias').insert([{
-                  propriedade_id: propId,
+                await supabase.from('pendencias').upsert([{
+                  propriedade_id: prop.id,
                   titulo: 'Comprovação de 100% dos EPIs e Fichas Assinadas (NR-31)',
                   descricao: 'Anexar recibos de entrega de EPIs com assinatura dos trabalhadores para adequação ao Princípio 2 RTRS.',
                   status: 'Pendente',
-                  created_at: nowIso
-                }]);
+                  updated_at: nowIso
+                }], { onConflict: 'propriedade_id,titulo' });
               }
               if (answers.q6_deposito_defensivos === 'nao_adequado') {
-                await supabase.from('pendencias').insert([{
-                  propriedade_id: propId,
+                await supabase.from('pendencias').upsert([{
+                  propriedade_id: prop.id,
                   titulo: 'Padronização do Depósito de Defensivos e Resíduos',
                   descricao: 'Apresentar plano de adequação do depósito e guardas das notas de devolução de embalagens vazias.',
                   status: 'Pendente',
-                  created_at: nowIso
-                }]);
+                  updated_at: nowIso
+                }], { onConflict: 'propriedade_id,titulo' });
               }
             }
           } catch (e) {
-            console.warn('Aviso inserção pendências:', e);
+            console.warn('Aviso upsert pendências onboarding:', e);
           }
         }
       }

@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../lib/supabase';
-import { User, Mail, Shield, Loader2, CheckCircle2, ArrowLeft, Eye, EyeOff } from 'lucide-react';
+import { User, Mail, Shield, Loader2, CheckCircle2, ArrowLeft, Eye, EyeOff, Phone, MapPin, Save } from 'lucide-react';
+import PageHeader from '../../components/ui/PageHeader';
 
 export default function ProfileSettings() {
   const { user, role } = useAuth();
@@ -12,6 +13,83 @@ export default function ProfileSettings() {
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState('');
   const [error, setError] = useState('');
+
+  // Dados cadastrais editáveis
+  const [nome, setNome] = useState('');
+  const [telefone, setTelefone] = useState('');
+  const [regiao, setRegiao] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileSuccess, setProfileSuccess] = useState('');
+  const [profileError, setProfileError] = useState('');
+
+  useEffect(() => {
+    if (!user?.id) return;
+    setNome(user.user_metadata?.full_name || '');
+    setTelefone(user.user_metadata?.phone || '');
+    supabase
+      .from('perfis')
+      .select('nome, telefone, regiao')
+      .eq('id', user.id)
+      .maybeSingle()
+      .then(({ data }: any) => {
+        if (data) {
+          if (data.nome) setNome(data.nome);
+          if (data.telefone) setTelefone(data.telefone);
+          if (data.regiao) setRegiao(data.regiao);
+        }
+      });
+  }, [user?.id]);
+
+  const handleUpdateProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user?.id) return;
+    const cleanNome = nome.trim();
+    if (!cleanNome) {
+      setProfileError('Informe seu nome completo.');
+      return;
+    }
+
+    setSavingProfile(true);
+    setProfileError('');
+    setProfileSuccess('');
+
+    try {
+      const cleanTel = telefone.trim() || null;
+      const cleanRegiao = regiao.trim() || null;
+      const nowIso = new Date().toISOString();
+
+      const { error: perfErr } = await supabase
+        .from('perfis')
+        .update({
+          nome: cleanNome,
+          telefone: cleanTel,
+          regiao: cleanRegiao,
+          updated_at: nowIso
+        })
+        .eq('id', user.id);
+
+      if (perfErr) throw perfErr;
+
+      try {
+        await supabase.auth.updateUser({
+          data: { full_name: cleanNome, phone: cleanTel || '' }
+        });
+      } catch {}
+
+      if (role === 'produtor') {
+        await supabase
+          .from('propriedades')
+          .update({ nome_produtor: cleanNome, updated_at: nowIso })
+          .eq('produtor_id', user.id);
+      }
+
+      setProfileSuccess('Dados cadastrais atualizados com sucesso!');
+    } catch (err: any) {
+      setProfileError(err?.message || 'Não foi possível salvar os dados do perfil.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,26 +123,25 @@ export default function ProfileSettings() {
 
   return (
     <div className="space-y-8 max-w-4xl mx-auto">
-      {/* Header com Navegação Explícita */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-gray-200/60 pb-6">
-        <div>
-          <h1 className="text-3xl font-extrabold text-gray-900 tracking-tight">Meu Perfil</h1>
-          <p className="text-gray-500 mt-1">Gerencie suas configurações e credenciais de segurança.</p>
-        </div>
-        
-        {/* Botão de Voltar Redundante para acessibilidade */}
-        <button 
-          onClick={() => navigate(-1)}
-          className="hidden sm:flex items-center gap-2 text-sm font-semibold text-gray-600 hover:text-gray-900 bg-white hover:bg-gray-50 border border-gray-200 px-4 py-2 rounded-xl shadow-sm transition-all"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          Voltar ao Painel
-        </button>
-      </div>
+      <PageHeader
+        badgeText="Conta & Segurança"
+        badgeIcon={<Shield className="w-3.5 h-3.5" />}
+        title="Meu Perfil"
+        subtitle="Gerencie suas informações cadastrais e credenciais de segurança."
+        actions={
+          <button
+            onClick={() => navigate(-1)}
+            className="hidden sm:flex items-center gap-2 text-xs font-extrabold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 px-4 py-2.5 rounded-2xl transition-all cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Voltar ao Painel
+          </button>
+        }
+      />
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
         {/* Card 1: Informações de Perfil */}
-        <div className="bg-white/80 backdrop-blur-sm shadow-sm border border-emerald-100 rounded-2xl overflow-hidden group hover:shadow-md transition-shadow duration-300">
+        <div className="bg-white shadow-xs border border-slate-200/80 rounded-3xl overflow-hidden hover:shadow-md transition-shadow duration-300">
           <div className="px-6 py-5 border-b border-emerald-50 bg-gradient-to-r from-emerald-50 to-teal-50 flex items-center gap-3">
             <div className="bg-white p-2 rounded-lg shadow-sm">
               <User className="w-5 h-5 text-emerald-600" />
@@ -72,31 +149,95 @@ export default function ProfileSettings() {
             <h2 className="font-bold text-lg text-emerald-900">Dados da Conta</h2>
           </div>
           
-          <div className="p-6">
-            <dl className="space-y-6">
-              <div className="bg-gray-50/50 p-4 rounded-xl border border-gray-100">
-                <dt className="text-sm font-semibold text-gray-500 flex items-center gap-2 mb-1 uppercase tracking-wider">
-                  <Mail className="w-4 h-4 text-emerald-600" /> E-mail de Acesso
+          <div className="p-6 space-y-5">
+            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="bg-gray-50/70 p-3.5 rounded-xl border border-gray-100">
+                <dt className="text-[11px] font-semibold text-gray-500 flex items-center gap-1.5 mb-1 uppercase tracking-wider">
+                  <Mail className="w-3.5 h-3.5 text-emerald-600" /> E-mail de Acesso
                 </dt>
-                <dd className="text-base text-gray-900 font-medium truncate">{user.email}</dd>
+                <dd className="text-sm text-gray-900 font-semibold truncate">{user.email}</dd>
               </div>
               
-              <div className="bg-emerald-50/30 p-4 rounded-xl border border-emerald-100/50">
-                <dt className="text-sm font-semibold text-gray-500 flex items-center gap-2 mb-1 uppercase tracking-wider">
-                  <Shield className="w-4 h-4 text-emerald-600" /> Nível de Acesso (RBAC)
+              <div className="bg-emerald-50/40 p-3.5 rounded-xl border border-emerald-100/70">
+                <dt className="text-[11px] font-semibold text-gray-500 flex items-center gap-1.5 mb-1 uppercase tracking-wider">
+                  <Shield className="w-3.5 h-3.5 text-emerald-600" /> Nível de Acesso
                 </dt>
-                <dd className="mt-1">
-                  <span className="inline-flex items-center px-3 py-1 rounded-full text-sm font-black bg-emerald-100 text-emerald-800 uppercase tracking-widest border border-emerald-200 shadow-sm">
+                <dd className="mt-0.5">
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-100 text-emerald-800 uppercase tracking-widest border border-emerald-200">
                     {role || 'Não definido'}
                   </span>
                 </dd>
               </div>
             </dl>
+
+            <form onSubmit={handleUpdateProfile} className="space-y-4 pt-2 border-t border-gray-100">
+              {profileError && (
+                <div className="bg-red-50 border border-red-200 text-red-700 px-3.5 py-2.5 rounded-xl text-xs font-medium">
+                  {profileError}
+                </div>
+              )}
+              {profileSuccess && (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 px-3.5 py-2.5 rounded-xl text-xs font-medium flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" /> {profileSuccess}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+                  <User className="w-3.5 h-3.5 text-emerald-600" /> Nome Completo
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={nome}
+                  onChange={(e) => setNome(e.target.value)}
+                  placeholder="Seu nome completo"
+                  className="block w-full px-3.5 py-2.5 border border-gray-300 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-foreground"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+                    <Phone className="w-3.5 h-3.5 text-emerald-600" /> Telefone / WhatsApp
+                  </label>
+                  <input
+                    type="tel"
+                    value={telefone}
+                    onChange={(e) => setTelefone(e.target.value)}
+                    placeholder="(67) 99999-9999"
+                    className="block w-full px-3.5 py-2.5 border border-gray-300 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-foreground"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-emerald-600" /> Município / Região
+                  </label>
+                  <input
+                    type="text"
+                    value={regiao}
+                    onChange={(e) => setRegiao(e.target.value)}
+                    placeholder="Ex: Dourados, MS"
+                    className="block w-full px-3.5 py-2.5 border border-gray-300 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-foreground"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="w-full flex justify-center items-center gap-2 py-2.5 px-4 rounded-xl shadow-sm text-sm font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-70 transition-colors cursor-pointer"
+              >
+                {savingProfile ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                <span>{savingProfile ? 'Salvando...' : 'Salvar Dados do Perfil'}</span>
+              </button>
+            </form>
           </div>
         </div>
 
         {/* Card 2: Segurança */}
-        <div className="bg-white/80 backdrop-blur-sm shadow-sm border border-gray-200/60 rounded-2xl overflow-hidden group hover:shadow-md transition-shadow duration-300">
+        <div className="bg-white shadow-xs border border-slate-200/80 rounded-3xl overflow-hidden hover:shadow-md transition-shadow duration-300">
           <div className="px-6 py-5 border-b border-gray-100 bg-gray-50 flex items-center gap-3">
             <div className="bg-white p-2 rounded-lg shadow-sm">
               <Shield className="w-5 h-5 text-gray-700" />

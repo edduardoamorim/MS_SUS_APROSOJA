@@ -45,6 +45,8 @@ export interface PanoramaScoreRTRSProps {
   onBackToQuestions?: () => void;
   onSubmitAuditoria?: () => void;
   isSubmitting?: boolean;
+  submitLabel?: string;
+  submittingLabel?: string;
   readOnly?: boolean;
   embedded?: boolean;
   etapa?: string;
@@ -77,6 +79,8 @@ export default function PanoramaScoreRTRS({
   onBackToQuestions,
   onSubmitAuditoria,
   isSubmitting = false,
+  submitLabel,
+  submittingLabel,
   readOnly = false,
   embedded = false,
   etapa = 'Auditoria Oficial',
@@ -797,7 +801,9 @@ export default function PanoramaScoreRTRS({
                     {item.observacao ? (
                       <div className="p-2.5 bg-amber-50/70 rounded-xl border border-amber-200/80 text-xs text-amber-950 space-y-0.5">
                         <span className="font-extrabold text-[10px] text-amber-900 block uppercase tracking-wider">
-                          Observação Técnica do Auditor:
+                          {etapa?.toLowerCase().includes('autoavalia')
+                            ? 'Observação Registrada na Autoavaliação:'
+                            : 'Observação Técnica do Auditor:'}
                         </span>
                         <p className="italic font-medium leading-relaxed text-[11px] sm:text-xs">
                           "{item.observacao}"
@@ -844,11 +850,11 @@ export default function PanoramaScoreRTRS({
                 className="w-full sm:w-auto px-5 py-2 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white rounded-xl font-extrabold text-xs shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-102 active:scale-95 transition-all duration-300 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
               >
                 {isSubmitting ? (
-                  <span>Submetendo Vistoria...</span>
+                  <span>{submittingLabel || 'Submetendo Vistoria...'}</span>
                 ) : (
                   <>
                     <FileCheck2 className="w-4 h-4 text-emerald-300" />
-                    <span>Concluir & Submeter Vistoria</span>
+                    <span>{submitLabel || 'Concluir & Submeter Vistoria'}</span>
                   </>
                 )}
               </button>

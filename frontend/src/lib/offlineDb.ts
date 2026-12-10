@@ -10,17 +10,25 @@ export function onOutboxChange(listener: OutboxListener): () => void {
   };
 }
 
+let notifyOutboxTimer: ReturnType<typeof setTimeout> | null = null;
+
 export function notifyOutboxChange(): void {
-  outboxListeners.forEach(listener => {
-    try {
-      listener();
-    } catch (err) {
-      console.warn('[OfflineDB] Erro ao notificar ouvinte de outbox:', err);
-    }
-  });
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('ms:outbox-changed'));
+  if (notifyOutboxTimer) {
+    clearTimeout(notifyOutboxTimer);
   }
+  notifyOutboxTimer = setTimeout(() => {
+    notifyOutboxTimer = null;
+    outboxListeners.forEach(listener => {
+      try {
+        listener();
+      } catch (err) {
+        console.warn('[OfflineDB] Erro ao notificar ouvinte de outbox:', err);
+      }
+    });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('ms:outbox-changed'));
+    }
+  }, 80);
 }
 
 import Dexie, { type Table, liveQuery } from 'dexie';
@@ -495,6 +503,39 @@ export async function enqueueMutation(params: {
 }
 
 /**
+ * Enfileira múltiplas mutações em uma única operação bulkAdd no IndexedDB
+ */
+export async function bulkEnqueueMutations(
+  paramsList: Array<{
+    table: string;
+    action: MutationAction;
+    payload: any;
+    on_conflict?: string;
+    match_key?: Record<string, any>;
+    file_ids?: string[];
+  }>
+): Promise<void> {
+  if (!paramsList || paramsList.length === 0) return;
+  const now = new Date().toISOString();
+  const entries: OutboxMutation[] = paramsList.map(params => ({
+    client_mutation_id: generateUUID(),
+    table: params.table,
+    action: params.action,
+    payload: params.payload,
+    on_conflict: params.on_conflict,
+    match_key: params.match_key,
+    file_ids: params.file_ids || [],
+    status: 'pending',
+    retry_count: 0,
+    attempts: 0,
+    created_at: now,
+    updated_at: now
+  }));
+  await db.outbox_mutations.bulkAdd(entries);
+  notifyOutboxChange();
+}
+
+/**
  * Enfileira um arquivo bruto (Blob/File) na fila outbox_files
  */
 export async function enqueueFile(params: {
@@ -533,35 +574,39 @@ export async function enqueueFile(params: {
  */
 export async function removeEvidenceLocally(auditoriaId: string, perguntaId: string): Promise<void> {
   const now = new Date().toISOString();
+  const canonId = normalizePerguntaId(perguntaId);
+  const candidateIds = canonId && canonId !== perguntaId ? [canonId, perguntaId] : [perguntaId];
 
-  // 1. Atualizar cached_respostas imediatamente
-  const existingCached = await db.cached_respostas.get([auditoriaId, perguntaId]);
-  if (existingCached) {
-    await db.cached_respostas.put({
-      ...existingCached,
-      evidencia_url: null,
-      evidencia_uploaded_at: null,
-      data_envio: null,
-      updated_at: now
-    });
-  } else {
-    await db.cached_respostas.put({
-      auditoria_id: auditoriaId,
-      pergunta_id: perguntaId,
-      conforme: null,
-      observacoes: '',
-      evidencia_url: null,
-      evidencia_uploaded_at: null,
-      data_envio: null,
-      updated_at: now
-    });
+  // 1. Atualizar cached_respostas imediatamente (canônico e eventual chave legada)
+  for (const pid of candidateIds) {
+    const existingCached = await db.cached_respostas.get([auditoriaId, pid]);
+    if (existingCached) {
+      await db.cached_respostas.put({
+        ...existingCached,
+        evidencia_url: null,
+        evidencia_uploaded_at: null,
+        data_envio: null,
+        updated_at: now
+      });
+    } else if (pid === canonId) {
+      await db.cached_respostas.put({
+        auditoria_id: auditoriaId,
+        pergunta_id: pid,
+        conforme: null,
+        observacoes: '',
+        evidencia_url: null,
+        evidencia_uploaded_at: null,
+        data_envio: null,
+        updated_at: now
+      });
+    }
   }
 
   // 2. Buscar mutações pendentes desta resposta e remover arquivos da outbox_files
   const pendingMutations = await db.outbox_mutations
     .where('table')
     .equals('respostas_auditoria')
-    .and(m => m.payload?.auditoria_id === auditoriaId && m.payload?.pergunta_id === perguntaId)
+    .and(m => m.payload?.auditoria_id === auditoriaId && normalizePerguntaId(m.payload?.pergunta_id) === canonId)
     .toArray();
 
   for (const mut of pendingMutations) {
@@ -583,35 +628,49 @@ export async function removeEvidenceLocally(auditoriaId: string, perguntaId: str
     }
   }
 
-  // 3. Buscar arquivos em outbox_files pelo storage_path correspondente
+  // 3. Buscar arquivos em outbox_files pelo storage_path ou file_name correspondente (underscore e barra)
   const matchingFiles = await db.outbox_files
-    .filter(f => 
-      f.storage_path.includes(auditoriaId + '/' + perguntaId + '_') || 
-      f.storage_path.includes('temp/' + perguntaId + '_') ||
-      f.storage_path.includes('/' + perguntaId + '_')
-    )
+    .filter(f => {
+      const sp = f.storage_path || '';
+      const fn = f.file_name || '';
+      return candidateIds.some(pid =>
+        sp.includes(`evidencia_${auditoriaId}_${pid}`) ||
+        fn.includes(`evidencia_${auditoriaId}_${pid}`) ||
+        sp.includes(`${auditoriaId}_${pid}`) ||
+        fn.includes(`${auditoriaId}_${pid}`) ||
+        sp.includes(`evidencia_temp_${pid}`) ||
+        fn.includes(`evidencia_temp_${pid}`) ||
+        sp.includes(`temp_${pid}`) ||
+        sp.includes(`${auditoriaId}/${pid}_`) ||
+        sp.includes(`/${pid}_`)
+      );
+    })
     .toArray();
 
   if (matchingFiles.length > 0) {
     await db.outbox_files.bulkDelete(matchingFiles.map(f => f.id));
   }
 
-  // 4. Limpar ou atualizar entradas pendentes no sync_journal via busca no índice composto
+  // 4. Limpar ou atualizar entradas pendentes no sync_journal para todas as chaves equivalentes
   try {
-    const jItem = await db.sync_journal
-      .where('[auditoria_id+pergunta_id]')
-      .equals([auditoriaId, perguntaId])
-      .first();
-    if (jItem && jItem.id) {
-      await db.sync_journal.update(jItem.id, {
-        file_blob: undefined,
-        file_name: undefined,
-        mime_type: undefined,
-        storage_path: undefined,
-        evidencia_url: null,
-        is_explicit_delete: true,
-        updated_at: now
-      });
+    const journalItems = await db.sync_journal
+      .where('auditoria_id')
+      .equals(auditoriaId)
+      .toArray();
+
+    for (const jItem of journalItems) {
+      if (jItem.id && normalizePerguntaId(jItem.pergunta_id) === canonId) {
+        await db.sync_journal.update(jItem.id, {
+          file_blob: undefined,
+          file_name: undefined,
+          mime_type: undefined,
+          storage_path: undefined,
+          evidencia_url: null,
+          is_explicit_delete: true,
+          status: 'pending',
+          updated_at: now
+        });
+      }
     }
   } catch (jErr) {
     console.warn('[OfflineDB] Aviso ao limpar evidência do sync_journal:', jErr);
@@ -624,15 +683,38 @@ export async function removeEvidenceLocally(auditoriaId: string, perguntaId: str
  * Zera flags de erro de autenticação e reabilita itens para envio imediato após novo login
  */
 export async function resetAuthFailedQueueItems(): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
   try {
+    const journalItems = await db.sync_journal.toArray();
+    for (const item of journalItems) {
+      if (!item.id) continue;
+      if (!item.auditoria_id || !item.pergunta_id || item.auditoria_id === 'undefined' || item.pergunta_id === 'undefined') {
+        continue;
+      }
+      const updatedMs = new Date(item.updated_at || item.created_at || 0).getTime();
+      const isStaleSyncing = item.status === 'syncing' && nowMs - updatedMs > 30000;
+      if (item.status === 'failed' || isStaleSyncing) {
+        await db.sync_journal.update(item.id, {
+          status: 'pending',
+          last_error: undefined,
+          updated_at: nowIso
+        });
+      }
+    }
+
     const mutations = await db.outbox_mutations.toArray();
     for (const m of mutations) {
+      if (!m.id) continue;
+      if (!m.payload || typeof m.payload !== 'object' || Object.keys(m.payload).length === 0) {
+        continue;
+      }
       if (
-        m.id &&
-        (m.error_type === 'auth_error' ||
-         (m.status === 'failed_permanently' && m.error_message?.toLowerCase().includes('auth')) ||
-         m.error_message?.toLowerCase().includes('sessão') ||
-         m.error_message?.toLowerCase().includes('jwt'))
+        m.error_type === 'auth_error' ||
+        m.status === 'failed' ||
+        m.status === 'failed_permanently' ||
+        m.status === 'pending_retry' ||
+        m.status === 'syncing'
       ) {
         await db.outbox_mutations.update(m.id, {
           status: 'pending',
@@ -640,27 +722,35 @@ export async function resetAuthFailedQueueItems(): Promise<void> {
           retry_count: 0,
           next_retry_at: undefined,
           error_type: undefined,
+          error_code: undefined,
           error_message: undefined,
-          updated_at: new Date().toISOString()
+          last_error: undefined,
+          updated_at: nowIso
         });
       }
     }
 
     const files = await db.outbox_files.toArray();
     for (const f of files) {
+      if (!f.id) continue;
+      const hasValidData = Boolean(f.public_url) || Boolean(f.file_blob && (f.file_blob as any).size > 0);
+      if (!hasValidData) continue;
+
       if (
-        f.id &&
-        (f.error_type === 'auth_error' ||
-         (f.status === 'failed_permanently' && f.error_message?.toLowerCase().includes('auth')) ||
-         f.error_message?.toLowerCase().includes('sessão') ||
-         f.error_message?.toLowerCase().includes('jwt'))
+        f.error_type === 'auth_error' ||
+        f.status === 'failed' ||
+        f.status === 'failed_permanently' ||
+        f.status === 'pending_retry' ||
+        f.status === 'uploading'
       ) {
         await db.outbox_files.update(f.id, {
-          status: 'pending',
+          status: f.public_url ? 'uploaded_pending_db' : 'pending',
           attempts: 0,
           next_retry_at: undefined,
           error_type: undefined,
-          error_message: undefined
+          error_code: undefined,
+          error_message: undefined,
+          last_error: undefined
         });
       }
     }
@@ -959,7 +1049,7 @@ export async function rehabilitateFailedQueueForRetry(): Promise<number> {
   try {
     const files = await db.outbox_files.toArray();
     for (const f of files) {
-      if (!f.file_blob || (f.file_blob as any).size === 0) {
+      if (!f.public_url && (!f.file_blob || (f.file_blob as any).size === 0)) {
         await db.outbox_files.delete(f.id);
         continue;
       }
@@ -1392,7 +1482,7 @@ export async function cleanupAndMigrateLegacyQueue(): Promise<{
 
     for (const m of mutations) {
       if (!m.id) continue;
-      if (m.status === 'failed_permanently' || m.status === 'failed' || !m.payload) {
+      if (!m.payload || typeof m.payload !== 'object' || Object.keys(m.payload).length === 0) {
         mutsToDelete.push(m.id);
         cleanedMutations++;
         continue;
@@ -1590,16 +1680,16 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
     let finalEvidenciaUrl: string | null = null;
     let finalUploadedAt: string | null = null;
 
-    const isExplicitDel = !!(item.is_explicit_delete || (item.evidencia_url === null && (item.is_explicit_delete || !existingCached?.evidencia_url)));
+    const isExplicitDel = !!(item.is_explicit_delete === true || item.evidencia_url === null);
 
-    if (safeBlob) {
+    if (!isExplicitDel && safeBlob) {
       try {
         finalEvidenciaUrl = item.evidencia_url || URL.createObjectURL(safeBlob);
       } catch {
         finalEvidenciaUrl = item.evidencia_url || null;
       }
       finalUploadedAt = nowIso;
-    } else if (item.evidencia_url === null && (item.is_explicit_delete || !existingCached?.evidencia_url)) {
+    } else if (isExplicitDel) {
       // Exclusão de evidência solicitada explicitamente
       finalEvidenciaUrl = null;
       finalUploadedAt = null;
@@ -1641,14 +1731,14 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
       conforme: safeConforme,
       nao_se_aplica: safeNaoSeAplica,
       observacoes: item.observacoes !== undefined ? item.observacoes : (existingJournal?.observacoes || ''),
-      file_blob: safeBlob || (item.evidencia_url === null ? undefined : existingJournal?.file_blob),
-      file_name: item.file_name || (item.evidencia_url === null ? undefined : existingJournal?.file_name),
-      mime_type: item.mime_type || (item.evidencia_url === null ? undefined : existingJournal?.mime_type),
-      storage_path: item.storage_path || (item.evidencia_url === null ? undefined : existingJournal?.storage_path),
+      file_blob: isExplicitDel ? undefined : (safeBlob || existingJournal?.file_blob),
+      file_name: isExplicitDel ? undefined : (item.file_name || existingJournal?.file_name),
+      mime_type: isExplicitDel ? undefined : (item.mime_type || existingJournal?.mime_type),
+      storage_path: isExplicitDel ? undefined : (item.storage_path || existingJournal?.storage_path),
       evidencia_url: finalEvidenciaUrl,
       is_explicit_delete: isExplicitDel,
       numero_criterio: item.numero_criterio || existingCached?.numero_criterio,
-      status: 'pending',
+      status: item.status || 'pending',
       created_at: existingJournal?.created_at || created,
       updated_at: nowIso,
       attempts: 0
@@ -1660,14 +1750,120 @@ export async function recordAuditChange(item: SyncJournalItem): Promise<void> {
   notifyOutboxChange();
 }
 
+/**
+ * Gravação em Lote Atômica (Unified WAL):
+ * Processa centenas de respostas em uma única transação RW no IndexedDB (bulkPut),
+ * disparando notifyOutboxChange apenas uma única vez ao final.
+ */
+export async function bulkRecordAuditChanges(items: SyncJournalItem[]): Promise<void> {
+  if (!items || items.length === 0) return;
+
+  await db.transaction('rw', [db.cached_respostas, db.sync_journal], async () => {
+    const byAudit = new Map<string, SyncJournalItem[]>();
+    for (const item of items) {
+      if (!item.auditoria_id || !item.pergunta_id) continue;
+      const list = byAudit.get(item.auditoria_id) || [];
+      list.push(item);
+      byAudit.set(item.auditoria_id, list);
+    }
+
+    const cachedToPut: CachedResposta[] = [];
+    const journalToPut: SyncJournalItem[] = [];
+
+    for (const [audId, audItems] of byAudit.entries()) {
+      const [existingCachedList, existingJournalList] = await Promise.all([
+        db.cached_respostas.where('auditoria_id').equals(audId).toArray(),
+        db.sync_journal.where('auditoria_id').equals(audId).toArray()
+      ]);
+
+      const cachedMap = new Map<string, CachedResposta>();
+      existingCachedList.forEach(c => cachedMap.set(normalizePerguntaId(c.pergunta_id), c));
+
+      const journalMap = new Map<string, SyncJournalItem>();
+      existingJournalList.forEach(j => journalMap.set(normalizePerguntaId(j.pergunta_id), j));
+
+      for (const item of audItems) {
+        const canonicalPerguntaId = normalizePerguntaId(item.pergunta_id);
+        const safeConforme = item.conforme ?? false;
+        const nowIso = item.updated_at || new Date().toISOString();
+        const created = item.created_at || Date.now();
+        const existingCached = cachedMap.get(canonicalPerguntaId);
+        const existingJournal = journalMap.get(canonicalPerguntaId);
+
+        const isExplicitDel = !!(item.is_explicit_delete === true || item.evidencia_url === null);
+        let finalEvidenciaUrl: string | null = null;
+        let finalUploadedAt: string | null = null;
+
+        if (isExplicitDel) {
+          finalEvidenciaUrl = null;
+          finalUploadedAt = null;
+        } else if (item.evidencia_url) {
+          finalEvidenciaUrl = item.evidencia_url;
+          finalUploadedAt = existingCached?.evidencia_uploaded_at || nowIso;
+        } else {
+          finalEvidenciaUrl = existingCached?.evidencia_url || null;
+          finalUploadedAt = existingCached?.evidencia_uploaded_at || (finalEvidenciaUrl ? nowIso : null);
+        }
+
+        const safeNaoSeAplica = item.nao_se_aplica !== undefined ? item.nao_se_aplica : (existingCached?.nao_se_aplica || false);
+
+        cachedToPut.push({
+          auditoria_id: audId,
+          pergunta_id: canonicalPerguntaId,
+          conforme: safeConforme,
+          nao_se_aplica: safeNaoSeAplica,
+          observacoes: item.observacoes !== undefined ? item.observacoes : (existingCached?.observacoes || ''),
+          evidencia_url: finalEvidenciaUrl,
+          numero_criterio: item.numero_criterio || existingCached?.numero_criterio,
+          updated_at: nowIso,
+          evidencia_uploaded_at: finalUploadedAt,
+          data_envio: finalEvidenciaUrl ? (finalUploadedAt || nowIso) : null
+        });
+
+        journalToPut.push({
+          id: existingJournal?.id,
+          auditoria_id: audId,
+          pergunta_id: canonicalPerguntaId,
+          conforme: safeConforme,
+          nao_se_aplica: safeNaoSeAplica,
+          observacoes: item.observacoes !== undefined ? item.observacoes : (existingJournal?.observacoes || ''),
+          file_blob: isExplicitDel ? undefined : existingJournal?.file_blob,
+          file_name: isExplicitDel ? undefined : (item.file_name || existingJournal?.file_name),
+          mime_type: isExplicitDel ? undefined : (item.mime_type || existingJournal?.mime_type),
+          storage_path: isExplicitDel ? undefined : (item.storage_path || existingJournal?.storage_path),
+          evidencia_url: finalEvidenciaUrl,
+          is_explicit_delete: isExplicitDel,
+          numero_criterio: item.numero_criterio || existingCached?.numero_criterio,
+          status: item.status || 'pending',
+          created_at: existingJournal?.created_at || created,
+          updated_at: nowIso,
+          attempts: 0
+        });
+      }
+    }
+
+    if (cachedToPut.length > 0) await db.cached_respostas.bulkPut(cachedToPut);
+    if (journalToPut.length > 0) await db.sync_journal.bulkPut(journalToPut);
+  });
+
+  notifyOutboxChange();
+}
+
 export async function getPendingJournalItems(forceAll = false): Promise<SyncJournalItem[]> {
   try {
     let items: SyncJournalItem[];
     if (forceAll) {
-      items = await db.sync_journal
+      const all = await db.sync_journal
         .where('status')
         .anyOf(['pending', 'failed', 'syncing'])
         .toArray();
+      const nowMs = Date.now();
+      items = all.filter(item => {
+        if (item.status !== 'syncing') return true;
+        // Só captura itens 'syncing' se estiverem órfãos há mais de 30s (evita concorrer com fast-path ativo)
+        const updatedMs = new Date(item.updated_at || item.created_at || 0).getTime();
+        return nowMs - updatedMs > 30000;
+      });
     } else {
       items = await db.sync_journal
         .where('status')

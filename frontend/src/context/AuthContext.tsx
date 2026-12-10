@@ -8,7 +8,6 @@ interface AuthContextType {
   role: string | null;
   loading: boolean;
   logout: () => Promise<void>;
-  setFallbackSession: (user: any, role: string) => void;
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -17,7 +16,6 @@ const AuthContext = createContext<AuthContextType>({
   role: null,
   loading: true,
   logout: async () => {},
-  setFallbackSession: () => {},
 });
 
 export const useAuth = () => useContext(AuthContext);
@@ -34,89 +32,75 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
-    // 1. Recuperar papel do cache local imediatamente para não travar offline
     const cachedRoleKey = `ms_cached_role_${usr.id}`;
-    const localRole = localStorage.getItem(cachedRoleKey) || localStorage.getItem('ms_last_active_role');
+    const localRole = localStorage.getItem(cachedRoleKey);
     if (localRole) {
       setRole(localRole);
     }
 
-    const metaRole = usr.user_metadata?.role;
-    if (metaRole) {
-      setRole(metaRole);
-      localStorage.setItem(cachedRoleKey, metaRole);
-      localStorage.setItem('ms_last_active_role', metaRole);
-      return;
-    }
+    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+    if (isOnline) {
+      try {
+        let perfil: { id: string; role?: string | null; status?: string | null } | null = null;
+        const { data: byId } = await supabase
+          .from('perfis')
+          .select('id, role, status')
+          .eq('id', usr.id)
+          .maybeSingle();
 
-    try {
-      const { data: byId } = await supabase.from('perfis').select('role').eq('id', usr.id).maybeSingle();
-      if (byId?.role) {
-        setRole(byId.role);
-        localStorage.setItem(cachedRoleKey, byId.role);
-        localStorage.setItem('ms_last_active_role', byId.role);
-        return;
-      }
+        if (byId) {
+          perfil = byId;
+        } else if (usr.email) {
+          const cleanEmail = usr.email.trim().toLowerCase();
+          const { data: byEmail } = await supabase
+            .from('perfis')
+            .select('id, role, status')
+            .ilike('email', cleanEmail)
+            .maybeSingle();
+          if (byEmail) perfil = byEmail;
+        }
 
-      if (usr.email) {
-        const cleanEmail = usr.email.trim().toLowerCase();
-        const { data: byEmail } = await supabase.from('perfis').select('role').ilike('email', cleanEmail).maybeSingle();
-        if (byEmail?.role) {
-          setRole(byEmail.role);
-          localStorage.setItem(cachedRoleKey, byEmail.role);
-          localStorage.setItem('ms_last_active_role', byEmail.role);
+        if (perfil?.status === 'Inativo') {
+          try {
+            sessionStorage.setItem(
+              'ms_auth_blocked_reason',
+              'Sua conta encontra-se inativa. Entre em contato com o Gestor do programa MS Sustentável.'
+            );
+          } catch {}
+          localStorage.removeItem(cachedRoleKey);
+          localStorage.removeItem('ms_auth_fallback_session');
+          localStorage.removeItem('ms_last_active_role');
+          try {
+            await supabase.auth.signOut();
+          } catch {}
+          setSession(null);
+          setUser(null);
+          setRole(null);
           return;
         }
 
-        if (cleanEmail.includes('tecnico') || cleanEmail.includes('analistacampo') || cleanEmail.includes('patricia') || cleanEmail.includes('alexandre')) {
-          setRole('tecnico');
-          localStorage.setItem(cachedRoleKey, 'tecnico');
-          localStorage.setItem('ms_last_active_role', 'tecnico');
+        if (perfil?.role) {
+          setRole(perfil.role);
+          localStorage.setItem(cachedRoleKey, perfil.role);
           return;
         }
-        if (cleanEmail.includes('gestor')) {
-          setRole('gestor');
-          localStorage.setItem(cachedRoleKey, 'gestor');
-          localStorage.setItem('ms_last_active_role', 'gestor');
-          return;
-        }
-        if (cleanEmail.includes('produtor')) {
-          setRole('produtor');
-          localStorage.setItem(cachedRoleKey, 'produtor');
-          localStorage.setItem('ms_last_active_role', 'produtor');
-          return;
-        }
-      }
-
-      const defaultRole = localRole || 'produtor';
-      setRole(defaultRole);
-    } catch (e) {
-      console.warn('Erro ao carregar papel do usuário da rede, usando cache local:', e);
-      if (localRole) {
-        setRole(localRole);
-      } else {
-        setRole('tecnico'); // Para técnicos em campo, fallback resiliente
+      } catch (e) {
+        console.warn('Erro ao consultar perfil no Supabase, usando cache escopado:', e);
       }
     }
-  };
 
-  const setFallbackSession = (fallbackUser: any, userRole: string) => {
-    const fakeSession: any = {
-      access_token: 'fallback-token',
-      token_type: 'bearer',
-      user: fallbackUser
-    };
-    localStorage.setItem('ms_auth_fallback_session', JSON.stringify({
-      user: fallbackUser,
-      role: userRole
-    }));
-    setUser(fallbackUser);
-    setSession(fakeSession);
-    setRole(userRole);
+    const fallbackRole = localRole || usr.user_metadata?.role || 'produtor';
+    setRole(fallbackRole);
+    localStorage.setItem(cachedRoleKey, fallbackRole);
   };
 
   const logout = async () => {
+    const currentUserId = user?.id;
     localStorage.removeItem('ms_auth_fallback_session');
+    localStorage.removeItem('ms_last_active_role');
+    if (currentUserId) {
+      localStorage.removeItem(`ms_cached_role_${currentUserId}`);
+    }
     try {
       await supabase.auth.signOut();
     } catch (e) {
@@ -128,100 +112,60 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }: any) => {
-      if (session?.user) {
-        setSession(session);
-        setUser(session.user);
-        const userRole = session.user.user_metadata?.role || localStorage.getItem('ms_last_active_role') || 'tecnico';
-        localStorage.setItem('ms_auth_fallback_session', JSON.stringify({
-          user: session.user,
-          role: userRole
-        }));
-        loadUserRole(session.user).finally(() => setLoading(false));
+    // Expurga chaves legadas inseguras de sessões antigas
+    localStorage.removeItem('ms_auth_fallback_session');
+    localStorage.removeItem('ms_last_active_role');
+
+    let isMounted = true;
+
+    supabase.auth.getSession().then(({ data: { session: currentSession } }: any) => {
+      if (!isMounted) return;
+      if (currentSession?.user) {
+        setLoading(true);
+        setSession(currentSession);
+        setUser(currentSession.user);
+        loadUserRole(currentSession.user).finally(() => {
+          if (isMounted) setLoading(false);
+        });
       } else {
-        const stored = localStorage.getItem('ms_auth_fallback_session');
-        if (stored) {
-          try {
-            const parsed = JSON.parse(stored);
-            if (parsed.user) {
-              setSession({ access_token: 'fallback-token', user: parsed.user } as any);
-              setUser(parsed.user);
-              setRole(parsed.role || 'tecnico');
-              setLoading(false);
-              return;
-            }
-          } catch (e) {}
-        }
-        const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-        if (!isOffline) {
-          setSession(null);
-          setUser(null);
-          setRole(null);
-        }
+        setSession(null);
+        setUser(null);
+        setRole(null);
         setLoading(false);
       }
     }).catch((err: any) => {
-      console.warn('Erro ao obter sessão remota, usando cache local:', err);
-      const stored = localStorage.getItem('ms_auth_fallback_session');
-      if (stored) {
-        try {
-          const parsed = JSON.parse(stored);
-          if (parsed.user) {
-            setUser(parsed.user);
-            setRole(parsed.role || 'tecnico');
-            setSession({ access_token: 'fallback-token', user: parsed.user } as any);
-            setLoading(false);
-            return;
-          }
-        } catch (e) {}
-      }
-      const lastRole = localStorage.getItem('ms_last_active_role') || 'tecnico';
-      setRole(lastRole);
+      console.warn('Erro ao obter sessão do Supabase:', err);
+      if (!isMounted) return;
+      setSession(null);
+      setUser(null);
+      setRole(null);
       setLoading(false);
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event: any, session: any) => {
-      if (session?.user) {
-        setSession(session);
-        setUser(session.user);
-        const userRole = session.user.user_metadata?.role || localStorage.getItem('ms_last_active_role') || 'tecnico';
-        localStorage.setItem('ms_auth_fallback_session', JSON.stringify({
-          user: session.user,
-          role: userRole
-        }));
-        await loadUserRole(session.user);
+    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event: any, nextSession: any) => {
+      if (!isMounted) return;
+      if (nextSession?.user) {
+        setLoading(true);
+        setSession(nextSession);
+        setUser(nextSession.user);
+        await loadUserRole(nextSession.user);
+        if (isMounted) setLoading(false);
       } else {
-        // Blindagem contra perda de sessão em oscilações de rede offline
-        const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-        const stored = localStorage.getItem('ms_auth_fallback_session');
-        if (stored) {
-          try {
-            const parsed = JSON.parse(stored);
-            if (parsed.user) {
-              setUser(parsed.user);
-              setRole(parsed.role || 'tecnico');
-              setSession({ access_token: 'fallback-token', user: parsed.user } as any);
-              setLoading(false);
-              return;
-            }
-          } catch (e) {}
-        }
-        if (!isOffline) {
-          setSession(null);
-          setUser(null);
-          setRole(null);
-        }
+        setSession(null);
+        setUser(null);
+        setRole(null);
+        if (isMounted) setLoading(false);
       }
-      setLoading(false);
     });
 
     return () => {
+      isMounted = false;
       subscription.unsubscribe();
     };
   }, []);
 
   return (
-    <AuthContext.Provider value={{ session, user, role, loading, logout, setFallbackSession }}>
+    <AuthContext.Provider value={{ session, user, role, loading, logout }}>
       {children}
     </AuthContext.Provider>
   );

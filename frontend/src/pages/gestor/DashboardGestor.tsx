@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   Building2, FileCheck2, AlertTriangle, 
   Map as MapIcon, Search, CheckCircle2, FileSearch, ShieldAlert,
@@ -14,8 +15,10 @@ import { useToast } from '../../context/ToastContext';
 import { CardSkeleton } from '../../components/ui/Skeleton';
 import ModalErrorBoundary from '../../components/ui/ModalErrorBoundary';
 import { persistFarmEtapa, resolveFarmEtapa } from '../../lib/etapaUtils';
+import { computeScoresByAuditMap } from '../../lib/rtrsScoreUtils';
 
 export default function DashboardGestor() {
+  const navigate = useNavigate();
   const { success, error } = useToast();
   const content = siteContent.dashboard_gestor;
   
@@ -31,6 +34,8 @@ export default function DashboardGestor() {
   const [totalCertificadas, setTotalCertificadas] = useState<number>(0);
   const [totalEmAvaliacao, setTotalEmAvaliacao] = useState<number>(0);
   const [totalPendencias, setTotalPendencias] = useState<number>(0);
+  const [unassignedFarmsCount, setUnassignedFarmsCount] = useState<number>(0);
+  const [emAnalisePendsCount, setEmAnalisePendsCount] = useState<number>(0);
   const [loadingDados, setLoadingDados] = useState(true);
   
   // AI States
@@ -64,12 +69,12 @@ export default function DashboardGestor() {
   async function fetchDashboardData() {
     setLoadingDados(true);
     try {
-      // 1. Busca Total Propriedades
-      const { count: propsCount } = await supabase
+      // 1. Busca Propriedades para contagem e triagem de fazendas sem técnico
+      const { data: propsList } = await supabase
         .from('propriedades')
-        .select('*', { count: 'exact', head: true });
+        .select('id, tecnico_id');
 
-      const totalProps = propsCount ?? 0;
+      const totalProps = propsList?.length ?? 0;
       setTotalPropriedades(totalProps);
 
       // 2. Busca Auditorias completas do Supabase
@@ -97,32 +102,29 @@ export default function DashboardGestor() {
       // 3. Busca respostas para cálculo de Score RTRS real por auditoria
       const { data: respData } = await supabase
         .from('respostas_auditoria')
-        .select('auditoria_id, conforme, nao_se_aplica');
+        .select('auditoria_id, pergunta_id, conforme, nao_se_aplica, updated_at');
 
-      // 4. Busca total de pendências ativas no estado
-      const { count: pendsCount } = await supabase
+      // 4. Busca pendências ativas e quantas estão Em Análise aguardando revisão
+      const { data: activePends } = await supabase
         .from('pendencias')
-        .select('*', { count: 'exact', head: true })
+        .select('id, status')
         .in('status', ['Pendente', 'Em Análise']);
 
-      setTotalPendencias(pendsCount ?? 0);
+      const pendsCount = activePends?.length ?? 0;
+      const emAnaliseCount = (activePends || []).filter((p: any) => p.status === 'Em Análise').length;
+      setTotalPendencias(pendsCount);
+      setEmAnalisePendsCount(emAnaliseCount);
 
-      // Mapear respostas por auditoria_id
-      const scoreMap = new Map<string, { total: number; conformes: number; score: number }>();
-      if (respData) {
-        respData.forEach((r: any) => {
-          if (!r.auditoria_id) return;
-          const current = scoreMap.get(r.auditoria_id) || { total: 0, conformes: 0, score: 0 };
-          if (!r.nao_se_aplica) {
-            current.total += 1;
-            if (r.conforme) {
-              current.conformes += 1;
-            }
-          }
-          current.score = current.total > 0 ? Math.round((current.conformes / current.total) * 100) : 0;
-          scoreMap.set(r.auditoria_id, current);
-        });
-      }
+      const propsWithAuditTech = new Set(
+        (audits || []).filter((a: any) => a.tecnico_responsavel_id && a.propriedade_id).map((a: any) => a.propriedade_id)
+      );
+      const unassignedCount = (propsList || []).filter(
+        (p: any) => !p.tecnico_id && !propsWithAuditTech.has(p.id)
+      ).length;
+      setUnassignedFarmsCount(unassignedCount);
+
+      // Mapear respostas por auditoria_id usando cálculo canônico dos 115 critérios
+      const scoreMap = computeScoresByAuditMap(respData || []);
 
       let mappedAudits: any[] = [];
       if (!auditsError && audits) {
@@ -150,7 +152,7 @@ export default function DashboardGestor() {
             etapa: resolvedEtapa,
             data: a.data_agendamento || a.created_at || new Date().toISOString(),
             score: calculatedScore,
-            totalRespondidos: scoreInfo?.total ?? 0,
+            totalRespondidos: scoreInfo?.aplicaveis ?? 0,
             conformesCount: scoreInfo?.conformes ?? 0,
             rawAudit: a
           };
@@ -264,6 +266,7 @@ export default function DashboardGestor() {
   const handleReject = async (motivoReprovacao: string) => {
     if (revisaoAuditoria) {
       try {
+        const target = auditorias.find(a => a.id === revisaoAuditoria.id);
         const { error: err } = await supabase
           .from('auditorias')
           .update({ status: 'Visita de Campo' })
@@ -272,13 +275,22 @@ export default function DashboardGestor() {
 
         if (revisaoAuditoria.propId) {
           try {
-            await supabase.from('pendencias').insert([{
+            const ajustePayload: any = {
               propriedade_id: revisaoAuditoria.propId,
-              titulo: `[AJUSTE GESTOR] Revisão solicitada na etapa ${revisaoAuditoria.etapa || 'atual'}: ${motivoReprovacao}`,
-              severidade: 'Alta',
-              status: 'Pendente'
-            }]);
-            setTotalPendencias(prev => prev + 1);
+              titulo: `[AJUSTE GESTOR] Revisão solicitada na etapa ${revisaoAuditoria.etapa || 'atual'}`,
+              descricao: motivoReprovacao,
+              motivo_rejeicao: motivoReprovacao,
+              status: 'Pendente',
+              updated_at: new Date().toISOString()
+            };
+            if (target?.rawAudit?.tecnico_responsavel_id) {
+              ajustePayload.tecnico_responsavel_id = target.rawAudit.tecnico_responsavel_id;
+            }
+            const { error: pendErr } = await supabase
+              .from('pendencias')
+              .upsert([ajustePayload], { onConflict: 'propriedade_id,titulo' });
+            if (pendErr) console.warn('Aviso ao registrar ajuste do gestor:', pendErr);
+            else setTotalPendencias(prev => prev + 1);
           } catch (pendErr) {
             console.warn('Aviso ao registrar pendência de ajuste:', pendErr);
           }
@@ -411,6 +423,16 @@ export default function DashboardGestor() {
                   <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 mb-2">Exigências Ativas</p>
                   <h3 className="text-4xl font-extrabold text-slate-900 tracking-tight">{totalPendencias}</h3>
                   <p className="text-xs text-red-600 font-bold mt-2">Adequações socioambientais</p>
+                  {emAnalisePendsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/app/gestor/propriedades?filtro=em_analise')}
+                      className="mt-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-100 hover:bg-indigo-200 text-indigo-900 text-[10px] font-black cursor-pointer transition-colors"
+                    >
+                      <Clock className="w-3 h-3 animate-pulse" />
+                      <span>{emAnalisePendsCount} resolução(ões) em análise</span>
+                    </button>
+                  )}
                 </div>
                 <div className="p-3.5 bg-red-100 text-red-600 rounded-2xl group-hover:bg-red-600 group-hover:text-white transition-colors duration-300">
                   <MapIcon className="w-6 h-6 transition-transform group-hover:scale-110" />
@@ -420,6 +442,51 @@ export default function DashboardGestor() {
           </>
         )}
       </div>
+
+      {/* Banner de Triagem Executiva (Fazendas sem Técnico ou Resoluções em Análise) */}
+      {(unassignedFarmsCount > 0 || emAnalisePendsCount > 0) && (
+        <div className="bg-amber-50/90 border border-amber-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="p-2.5 bg-amber-100 text-amber-800 rounded-xl border border-amber-300 shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-xs sm:text-sm font-extrabold text-amber-950 uppercase tracking-wider">
+                Fila de Triagem Executiva
+              </h4>
+              <p className="text-xs text-amber-900 font-medium mt-0.5">
+                {unassignedFarmsCount > 0 && (
+                  <><strong>{unassignedFarmsCount}</strong> propriedade(s) aguardando atribuição de técnico{emAnalisePendsCount > 0 ? ' • ' : '.'}</>
+                )}
+                {emAnalisePendsCount > 0 && (
+                  <><strong>{emAnalisePendsCount}</strong> resolução(ões) enviada(s) por produtores aguardando validação.</>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {unassignedFarmsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => navigate('/app/gestor/propriedades?filtro=sem_tecnico')}
+                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-extrabold transition-all cursor-pointer shadow-2xs"
+              >
+                Atribuir Técnico ({unassignedFarmsCount})
+              </button>
+            )}
+            {emAnalisePendsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => navigate('/app/gestor/propriedades?filtro=em_analise')}
+                className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-extrabold transition-all cursor-pointer shadow-2xs"
+              >
+                Avaliar Resoluções ({emAnalisePendsCount})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Alerta Executivo Banner */}
       <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-[#0B3B23] border border-emerald-800/60 rounded-3xl p-6 shadow-xl flex flex-col md:flex-row items-center justify-between gap-6 relative overflow-hidden group">
@@ -441,7 +508,7 @@ export default function DashboardGestor() {
         </div>
 
         <button 
-          onClick={() => window.location.href = '/app/gestor/auditorias'}
+          onClick={() => navigate('/app/gestor/auditorias')}
           className="group relative z-10 text-xs font-extrabold uppercase tracking-wider bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white px-6 py-3.5 rounded-2xl shadow-lg hover:shadow-emerald-900/50 hover:scale-105 active:scale-95 transition-all duration-300 shrink-0 cursor-pointer overflow-hidden flex items-center gap-2"
         >
           <span className="absolute inset-0 w-full h-full bg-white/20 -translate-x-full group-hover:translate-x-full transition-transform duration-1000 ease-out pointer-events-none" />
@@ -732,13 +799,23 @@ export default function DashboardGestor() {
           isOpen={!!selectedAuditForModal}
           onClose={() => setSelectedAuditForModal(null)}
           auditoria={selectedAuditForModal}
-          onStartVisita={() => {
-            setSelectedAuditForModal(null);
-            window.location.href = '/app/gestor/auditorias';
-          }}
+          onDeliberar={
+            selectedAuditForModal.status === 'Aguardando Aprovação'
+              ? (aud) => {
+                  const p = Array.isArray(aud.propriedades) ? aud.propriedades[0] : aud.propriedades;
+                  setRevisaoAuditoria({
+                    id: aud.id,
+                    nome: p?.nome_fazenda || 'Propriedade',
+                    propId: aud.propriedade_id || p?.id,
+                    etapa: aud.etapa,
+                    status: aud.status
+                  });
+                }
+              : undefined
+          }
           onOpenPendencias={() => {
             setSelectedAuditForModal(null);
-            window.location.href = '/app/gestor/propriedades';
+            navigate('/app/gestor/propriedades');
           }}
         />
       )}

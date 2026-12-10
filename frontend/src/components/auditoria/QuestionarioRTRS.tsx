@@ -1,19 +1,20 @@
 import { normalizePerguntaId } from '../../constants/rtrsMapping';
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { createPortal } from 'react-dom';
-import { CheckCircle2, Camera, AlertCircle, MinusCircle, X, Loader2, Image as ImageIcon, FileText, Save, ChevronLeft, ChevronRight, CloudCheck, Download, ExternalLink, WifiOff, UploadCloud, Award, Sparkles, ArrowRight, RotateCcw, Building2, User, Phone, Mail, MapPin, ClipboardList, Clock, ShieldCheck, AlertTriangle } from 'lucide-react';
+import { CheckCircle2, Camera, AlertCircle, MinusCircle, X, Loader2, Image as ImageIcon, FileText, Save, ChevronLeft, ChevronRight, CloudCheck, WifiOff, UploadCloud, Award, Sparkles, ArrowRight, RotateCcw, Building2, User, Phone, Mail, MapPin, ClipboardList, Clock, ShieldCheck, AlertTriangle } from 'lucide-react';
 import PanoramaScoreRTRS, { type PanoramaCriterioItem } from './PanoramaScoreRTRS';
+import AuditWorkspaceShell from './AuditWorkspaceShell';
+import ProducerOnboardingSummary from './ProducerOnboardingSummary';
+import EvidencePreviewModal from '../ui/EvidencePreviewModal';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
 import { useSync } from '../../context/SyncContext';
 import { syncEngine } from '../../services/syncEngine';
-import { recordAuditChange, removeJournalItem, generateUUID, notifyOutboxChange, enqueueMutation, enqueueFile, removeEvidenceLocally, db, updateCachedAuditoria, getCachedReadData, cacheReadData, getAllCachedPerguntas, bulkSavePerguntas, getCachedRespostasByAuditoria, bulkSaveRespostas, type CachedPergunta } from '../../lib/offlineDb';
+import { recordAuditChange, bulkRecordAuditChanges, removeJournalItem, generateUUID, notifyOutboxChange, enqueueMutation, bulkEnqueueMutations, enqueueFile, removeEvidenceLocally, db, updateCachedAuditoria, getCachedReadData, cacheReadData, getAllCachedPerguntas, bulkSavePerguntas, getCachedRespostasByAuditoria, bulkSaveRespostas, type CachedPergunta } from '../../lib/offlineDb';
 import { seedDefaultRTRSQuestions } from '../../services/precacheService';
 import { cleanEvidenceUrl, resolveEvidenceUrlAsync, isPdfEvidence } from '../../lib/evidenceService';
 import { resolveMunicipioFromCarOrName } from '../../lib/geoUtils';
 import { resolveFarmEtapa, persistFarmEtapa } from '../../lib/etapaUtils';
-import ExportarPdfButton from '../ui/ExportarPdfButton';
 
 interface QuestionarioRTRSProps {
   modo: 'autoavaliacao' | 'auditoria';
@@ -84,14 +85,17 @@ export default function QuestionarioRTRS({
   const [savingPartial, setSavingPartial] = useState(false);
   const [lastSavedTime, setLastSavedTime] = useState<string | null>(null);
   const [cameraLoadingId, setCameraLoadingId] = useState<string | null>(null);
+  const [removingEvidenceId, setRemovingEvidenceId] = useState<string | null>(null);
+  const lastMutationAtRef = useRef<Record<string, number>>({});
+  const deletedEvidencesRef = useRef<Record<string, number>>({});
+  const isSubmittingRef = useRef(false);
   const [currentAuditoriaId, setCurrentAuditoriaId] = useState<string | null>(auditoriaId || null);
   const [secaoAtiva, setSecaoAtiva] = useState<string>('');
   const [expandedOrientacoes, setExpandedOrientacoes] = useState<Record<string, boolean>>({});
   const [fotoAmpliada, setFotoAmpliada] = useState<string | null>(null);
   const [pdfAmpliado, setPdfAmpliado] = useState<string | null>(null);
   const [activeModalPerguntaId, setActiveModalPerguntaId] = useState<string | null>(null);
-  const [imageLoadError, setImageLoadError] = useState<boolean>(false);
-  const [isRecoveringEvidence, setIsRecoveringEvidence] = useState<boolean>(false);
+  const [producerOnboarding, setProducerOnboarding] = useState<any>(null);
 
   // Controle das 3 Abas Superiores Unificadas da Central Única da Fazenda
   const [activeMainTab, setActiveMainTab] = useState<'resumo' | 'criterios' | 'ficha'>(initialMainTab || 'criterios');
@@ -141,11 +145,11 @@ export default function QuestionarioRTRS({
 
   // Disparo automático e unificado de drenagem quando a conexão estiver ativa ("Nuvem Conectada")
   useEffect(() => {
-    if (isOnline && pendingCounts.total > 0 && !isSyncing) {
+    if (isOnline && pendingCounts.total > 0 && !isSyncing && !loading && !savingPartial && !isSubmittingRef.current) {
       console.log('[QuestionarioRTRS] Nuvem Conectada com pendências na fila. Disparando dreno automático...', pendingCounts);
       syncEngine.syncNow(true);
     }
-  }, [isOnline, pendingCounts.total, isSyncing]);
+  }, [isOnline, pendingCounts.total, isSyncing, loading, savingPartial]);
 
   // Efeito para buscar perguntas
   useEffect(() => {
@@ -277,6 +281,58 @@ export default function QuestionarioRTRS({
     return `rtrs_draft_${cleanName}`;
   };
 
+  const getDeletedCacheKey = () => `ms_deleted_ev_${getCacheKey()}`;
+
+  const loadDeletedTombstones = (): Record<string, number> => {
+    try {
+      const raw = localStorage.getItem(getDeletedCacheKey());
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          deletedEvidencesRef.current = parsed;
+          return parsed;
+        }
+      }
+    } catch {}
+    return deletedEvidencesRef.current;
+  };
+
+  const markEvidenceDeleted = (pId: string) => {
+    const canon = normalizePerguntaId(pId);
+    const nowMs = Date.now();
+    const next = { ...loadDeletedTombstones(), [canon]: nowMs };
+    deletedEvidencesRef.current = next;
+    try {
+      localStorage.setItem(getDeletedCacheKey(), JSON.stringify(next));
+    } catch {}
+  };
+
+  const clearEvidenceDeleted = (pId: string) => {
+    const canon = normalizePerguntaId(pId);
+    const current = loadDeletedTombstones();
+    if (canon in current) {
+      const next = { ...current };
+      delete next[canon];
+      deletedEvidencesRef.current = next;
+      try {
+        localStorage.setItem(getDeletedCacheKey(), JSON.stringify(next));
+      } catch {}
+    }
+  };
+
+  const isEvidenceTombstoned = (pId: string, serverUpdatedAt?: string | null): boolean => {
+    const canon = normalizePerguntaId(pId);
+    const map = Object.keys(deletedEvidencesRef.current).length > 0
+      ? deletedEvidencesRef.current
+      : loadDeletedTombstones();
+    const delAt = map[canon];
+    if (!delAt) return false;
+    if (!serverUpdatedAt) return true;
+    const srvMs = new Date(serverUpdatedAt).getTime();
+    if (Number.isNaN(srvMs)) return true;
+    return srvMs <= delAt + 5000;
+  };
+
   useEffect(() => {
     try {
       const localDraft = localStorage.getItem(getCacheKey());
@@ -304,6 +360,8 @@ export default function QuestionarioRTRS({
 
     async function fetchExistingRespostas() {
       fetchExistingRespostasRef.current = fetchExistingRespostas;
+      const fetchStartedAt = Date.now();
+      loadDeletedTombstones();
       setSyncingDb(true);
       try {
         let targetAuditId = currentAuditoriaId;
@@ -408,12 +466,18 @@ export default function QuestionarioRTRS({
           }
 
           if (Object.keys(loadedFromCache).length > 0) {
-            // Mapeia perguntas com alterações pendentes não enviadas neste aparelho
+            // Mapeia perguntas com alterações pendentes ou exclusões locais recentes neste aparelho
             const pendingCacheQuestionsSet = new Set<string>();
+            const deletedCacheQuestionsSet = new Set<string>();
             if (journalItems && journalItems.length > 0) {
               journalItems.forEach(j => {
+                const canonJ = normalizePerguntaId(j.pergunta_id);
                 pendingCacheQuestionsSet.add(j.pergunta_id);
-                pendingCacheQuestionsSet.add(normalizePerguntaId(j.pergunta_id));
+                pendingCacheQuestionsSet.add(canonJ);
+                if (j.is_explicit_delete || j.evidencia_url === null) {
+                  deletedCacheQuestionsSet.add(j.pergunta_id);
+                  deletedCacheQuestionsSet.add(canonJ);
+                }
               });
             }
 
@@ -422,37 +486,56 @@ export default function QuestionarioRTRS({
               const allKeys = new Set([...Object.keys(loadedFromCache), ...Object.keys(prev)]);
 
               allKeys.forEach(pid => {
+                const canonPid = normalizePerguntaId(pid);
+                if ((lastMutationAtRef.current[canonPid] || 0) > fetchStartedAt) {
+                  if (respostasRef.current[canonPid]) {
+                    merged[pid] = respostasRef.current[canonPid];
+                  } else if (prev[pid]) {
+                    merged[pid] = prev[pid];
+                  }
+                  return;
+                }
+
                 const incoming = loadedFromCache[pid];
                 const localDraft = prev[pid];
-                const hasPendingChange = pendingCacheQuestionsSet.has(pid) || pendingCacheQuestionsSet.has(normalizePerguntaId(pid));
+                const isDeleted =
+                  deletedCacheQuestionsSet.has(pid) ||
+                  deletedCacheQuestionsSet.has(canonPid) ||
+                  isEvidenceTombstoned(canonPid);
+                const hasPendingChange = pendingCacheQuestionsSet.has(pid) || pendingCacheQuestionsSet.has(canonPid);
 
                 if (incoming && localDraft) {
-                  const incomingUrl = incoming.evidenciaUrl;
+                  const incomingUrl = isDeleted ? null : (incoming.evidenciaUrl ?? null);
                   const prevUrl = localDraft.evidenciaUrl;
                   const safePrevUrl = prevUrl && !String(prevUrl).startsWith('blob:') ? prevUrl : null;
 
                   if (hasPendingChange) {
-                    // Mantém rascunho local caso haja alteração pendente de envio deste aparelho
                     merged[pid] = {
                       ...incoming,
                       ...localDraft,
-                      evidenciaUrl: incomingUrl || safePrevUrl || null
+                      evidenciaUrl: isDeleted ? null : (incomingUrl || safePrevUrl || null)
                     };
                   } else {
-                    // Verdade do banco/cache prevalece sobre rascunho antigo do PC
+                    // Verdade do banco/cache prevalece; não ressuscita URL antiga de localDraft
                     merged[pid] = {
                       ...localDraft,
                       ...incoming,
                       conforme: incoming.conforme !== undefined && incoming.conforme !== null ? incoming.conforme : localDraft.conforme,
                       nao_se_aplica: incoming.nao_se_aplica !== undefined ? incoming.nao_se_aplica : localDraft.nao_se_aplica,
                       observacao: incoming.observacao !== undefined && incoming.observacao !== '' ? incoming.observacao : localDraft.observacao,
-                      evidenciaUrl: incomingUrl || safePrevUrl || null
+                      evidenciaUrl: isDeleted ? null : incomingUrl
                     };
                   }
                 } else if (incoming) {
-                  merged[pid] = incoming;
+                  merged[pid] = {
+                    ...incoming,
+                    evidenciaUrl: isDeleted ? null : incoming.evidenciaUrl
+                  };
                 } else if (localDraft) {
-                  merged[pid] = localDraft;
+                  merged[pid] = {
+                    ...localDraft,
+                    evidenciaUrl: isDeleted ? null : localDraft.evidenciaUrl
+                  };
                 }
               });
 
@@ -556,6 +639,7 @@ export default function QuestionarioRTRS({
                 nao_se_aplica,
                 observacoes,
                 evidencia_url,
+                updated_at,
                 perguntas_rtrs (
                   id,
                   numero_criterio
@@ -576,6 +660,7 @@ export default function QuestionarioRTRS({
                     nao_se_aplica,
                     observacoes,
                     evidencia_url,
+                    updated_at,
                     auditoria_id,
                     perguntas_rtrs (
                       id,
@@ -606,23 +691,13 @@ export default function QuestionarioRTRS({
                     setCurrentAuditoriaId(bestSisterId);
                   }
 
-                  // Mesclar respostas preservando todas as perguntas respondidas
+                  // Mesclar respostas: a auditoria atual SEMPRE prevalece sobre irmãs antigas (inclusive se evidencia_url === null)
                   const combinedMap = new Map<string, any>();
-                  // 1. Respostas das irmãs
                   sisterResps.forEach((sr: any) => {
                     combinedMap.set(sr.pergunta_id, sr);
                   });
-                  // 2. Sobrepõe com a atual
                   finalServerRespostas.forEach((cr: any) => {
-                    const existing = combinedMap.get(cr.pergunta_id);
-                    if (!existing) {
-                      combinedMap.set(cr.pergunta_id, cr);
-                    } else {
-                      const hasVal = cr.conforme !== null || cr.nao_se_aplica || cr.observacoes || cr.evidencia_url;
-                      if (hasVal) {
-                        combinedMap.set(cr.pergunta_id, cr);
-                      }
-                    }
+                    combinedMap.set(cr.pergunta_id, cr);
                   });
                   finalServerRespostas = Array.from(combinedMap.values());
 
@@ -650,33 +725,37 @@ export default function QuestionarioRTRS({
             }
 
             if (!error && finalServerRespostas && finalServerRespostas.length > 0) {
-              // 1. Mapeia exclusões locais pendentes e evidências na outbox para blindar contra ressurreição e clobbering
+              // 1. Mapeia exclusões locais pendentes e evidências na outbox para blindar contra ressurreição
               const locallyDeletedEvidencias = new Set<string>();
               const localPendingWithEvidence = new Map<string, any>();
               pendingOutboxMutations.forEach(m => {
-                if (m.payload?.pergunta_id && m.payload?.evidencia_url === null) {
-                  locallyDeletedEvidencias.add(m.payload.pergunta_id);
-                } else if (m.payload?.pergunta_id && m.payload?.evidencia_url) {
-                  localPendingWithEvidence.set(m.payload.pergunta_id, m.payload);
+                if (!m.payload?.pergunta_id) return;
+                const canonM = normalizePerguntaId(m.payload.pergunta_id);
+                if (m.payload?.evidencia_url === null) {
+                  locallyDeletedEvidencias.add(canonM);
+                } else if (m.payload?.evidencia_url) {
+                  localPendingWithEvidence.set(canonM, m.payload);
                 }
               });
               pendingJournalItems.forEach(j => {
+                const canonJ = normalizePerguntaId(j.pergunta_id);
                 if (j.is_explicit_delete || j.evidencia_url === null) {
-                  locallyDeletedEvidencias.add(j.pergunta_id);
+                  locallyDeletedEvidencias.add(canonJ);
                 } else if (j.evidencia_url) {
-                  localPendingWithEvidence.set(j.pergunta_id, j);
+                  localPendingWithEvidence.set(canonJ, j);
                 }
               });
 
               // 2. Buscar dados atuais do Dexie (cached_respostas) para esta auditoria
               const currentLocalResps = await getCachedRespostasByAuditoria(targetAuditId);
               const localCachedMap = new Map<string, any>();
-              currentLocalResps.forEach(r => localCachedMap.set(r.pergunta_id, r));
+              currentLocalResps.forEach(r => localCachedMap.set(normalizePerguntaId(r.pergunta_id), r));
 
               const loadedRespostas: Record<string, any> = {};
               const cacheBatch: any[] = [];
 
               finalServerRespostas.forEach((r: any) => {
+                const canonR = normalizePerguntaId(r.pergunta_id);
                 const rawObs = (r as any).observacoes || '';
                 const numCrit = (r as any).perguntas_rtrs?.numero_criterio || '';
                 let evUrl = cleanEvidenceUrl(r.evidencia_url);
@@ -684,29 +763,23 @@ export default function QuestionarioRTRS({
                   evUrl = null;
                 }
 
-                // Se foi excluído localmente e ainda não sincronizou com o Supabase, preserva null!
-                if (locallyDeletedEvidencias.has(r.pergunta_id)) {
+                const tombstoned = isEvidenceTombstoned(canonR, r.updated_at);
+                if (locallyDeletedEvidencias.has(canonR) || tombstoned) {
+                  locallyDeletedEvidencias.add(canonR);
                   evUrl = null;
-                } else {
-                  // Se o Supabase não tem a evidência válida ou possui blob: efêmero,
-                  // preserva a evidência local confirmada ou pendente!
-                  const localExisting = localCachedMap.get(r.pergunta_id);
-                  const localPending = localPendingWithEvidence.get(r.pergunta_id);
-
-                  if (!evUrl || evUrl.startsWith('blob:')) {
-                    if (localPending?.evidencia_url) {
-                      evUrl = localPending.evidencia_url;
-                    } else if (localExisting?.evidencia_url) {
-                      evUrl = localExisting.evidencia_url;
-                    }
+                } else if (!evUrl || evUrl.startsWith('blob:')) {
+                  // Só usa pendente se houver upload ativamente pendente na fila (nunca ressuscita de localCachedMap)
+                  const localPending = localPendingWithEvidence.get(canonR);
+                  if (localPending?.evidencia_url) {
+                    evUrl = localPending.evidencia_url;
                   }
                 }
 
-                const localExisting = localCachedMap.get(r.pergunta_id);
-                const localEvUploadedAt = (r as any).evidencia_uploaded_at || localExisting?.evidencia_uploaded_at || null;
-                const localDataEnvio = (r as any).data_envio || localExisting?.data_envio || localEvUploadedAt || null;
+                const localExisting = localCachedMap.get(canonR);
+                const localEvUploadedAt = evUrl ? ((r as any).evidencia_uploaded_at || localExisting?.evidencia_uploaded_at || null) : null;
+                const localDataEnvio = evUrl ? ((r as any).data_envio || localExisting?.data_envio || localEvUploadedAt || null) : null;
 
-                loadedRespostas[r.pergunta_id] = {
+                loadedRespostas[canonR] = {
                   conforme: r.conforme,
                   nao_se_aplica: !!(r as any).nao_se_aplica,
                   observacao: rawObs,
@@ -718,7 +791,7 @@ export default function QuestionarioRTRS({
 
                 cacheBatch.push({
                   auditoria_id: targetAuditId,
-                  pergunta_id: r.pergunta_id,
+                  pergunta_id: canonR,
                   conforme: r.conforme,
                   nao_se_aplica: !!(r as any).nao_se_aplica,
                   observacoes: rawObs,
@@ -732,31 +805,45 @@ export default function QuestionarioRTRS({
 
               // Preserva também respostas locais que ainda não foram inseridas no Supabase
               currentLocalResps.forEach(lr => {
-                if (!loadedRespostas[lr.pergunta_id] && !locallyDeletedEvidencias.has(lr.pergunta_id)) {
-                  loadedRespostas[lr.pergunta_id] = {
+                const canonLr = normalizePerguntaId(lr.pergunta_id);
+                const isDel = locallyDeletedEvidencias.has(canonLr) || isEvidenceTombstoned(canonLr, lr.updated_at);
+                if (!loadedRespostas[canonLr]) {
+                  loadedRespostas[canonLr] = {
                     conforme: lr.conforme,
                     nao_se_aplica: !!lr.nao_se_aplica,
                     observacao: lr.observacoes || '',
-                    evidenciaUrl: lr.evidencia_url,
+                    evidenciaUrl: isDel ? null : lr.evidencia_url,
                     numero_criterio: lr.numero_criterio,
-                    evidencia_uploaded_at: lr.evidencia_uploaded_at,
-                    data_envio: lr.data_envio
+                    evidencia_uploaded_at: isDel ? null : lr.evidencia_uploaded_at,
+                    data_envio: isDel ? null : lr.data_envio
                   };
-                  cacheBatch.push(lr);
+                  cacheBatch.push({
+                    ...lr,
+                    pergunta_id: canonLr,
+                    evidencia_url: isDel ? null : lr.evidencia_url
+                  });
                 }
               });
-
-              const healBatch: { pergunta_id: string; evidencia_url: string }[] = [];
 
               setRespostas(prev => {
                 const merged: Record<string, RespostaItem> = { ...loadedRespostas };
                 const allKeys = new Set([...Object.keys(loadedRespostas), ...Object.keys(prev)]);
 
                 allKeys.forEach(pid => {
-                  const incoming = loadedRespostas[pid];
-                  const localDraft = prev[pid];
-                  const isExplicitlyDeleted = locallyDeletedEvidencias.has(pid);
-                  const hasPendingLocalChange = pendingQuestionsSet.has(pid) || pendingQuestionsSet.has(normalizePerguntaId(pid));
+                  const canonPid = normalizePerguntaId(pid);
+                  if ((lastMutationAtRef.current[canonPid] || 0) > fetchStartedAt) {
+                    if (respostasRef.current[canonPid]) {
+                      merged[pid] = respostasRef.current[canonPid];
+                    } else if (prev[pid]) {
+                      merged[pid] = prev[pid];
+                    }
+                    return;
+                  }
+
+                  const incoming = loadedRespostas[pid] || loadedRespostas[canonPid];
+                  const localDraft = prev[pid] || prev[canonPid];
+                  const isExplicitlyDeleted = locallyDeletedEvidencias.has(canonPid) || isEvidenceTombstoned(canonPid);
+                  const hasPendingLocalChange = pendingQuestionsSet.has(pid) || pendingQuestionsSet.has(canonPid);
 
                   if (incoming && localDraft) {
                     if (hasPendingLocalChange) {
@@ -766,14 +853,14 @@ export default function QuestionarioRTRS({
                         evidenciaUrl: isExplicitlyDeleted ? null : (incoming.evidenciaUrl || localDraft.evidenciaUrl || null)
                       };
                     } else {
-                      // Servidor/Cache PREVALECE sobre rascunho antigo do PC
+                      // Servidor PREVALECE sobre rascunho antigo do PC (nunca ressuscita localDraft.evidenciaUrl sobre null)
                       merged[pid] = {
                         ...localDraft,
                         ...incoming,
                         conforme: incoming.conforme !== undefined && incoming.conforme !== null ? incoming.conforme : localDraft.conforme,
                         nao_se_aplica: incoming.nao_se_aplica !== undefined ? incoming.nao_se_aplica : localDraft.nao_se_aplica,
                         observacao: incoming.observacao !== undefined && incoming.observacao !== '' ? incoming.observacao : localDraft.observacao,
-                        evidenciaUrl: isExplicitlyDeleted ? null : (incoming.evidenciaUrl || localDraft.evidenciaUrl || null)
+                        evidenciaUrl: isExplicitlyDeleted ? null : (incoming.evidenciaUrl ?? null)
                       };
                     }
                   } else if (incoming) {
@@ -787,19 +874,6 @@ export default function QuestionarioRTRS({
                       evidenciaUrl: isExplicitlyDeleted ? null : localDraft.evidenciaUrl
                     };
                   }
-
-                  // SELF-HEALING: se o item possui URL válida mas no banco Supabase estava ausente ou null
-                  if (!isExplicitlyDeleted && merged[pid]?.evidenciaUrl && (String(merged[pid].evidenciaUrl).startsWith('http') || String(merged[pid].evidenciaUrl).startsWith('data:'))) {
-                    const canonPid = normalizePerguntaId(pid);
-                    const serverItem = finalServerRespostas.find((sr: any) => normalizePerguntaId(sr.pergunta_id) === canonPid);
-                    const serverHasValidUrl = serverItem?.evidencia_url && !String(serverItem.evidencia_url).startsWith('blob:');
-                    if (!serverHasValidUrl) {
-                      healBatch.push({
-                        pergunta_id: canonPid,
-                        evidencia_url: merged[pid].evidenciaUrl!
-                      });
-                    }
-                  }
                 });
 
                 // Salva o resultado sincronizado atualizado no localStorage para curar o rascunho antigo do PC!
@@ -809,33 +883,6 @@ export default function QuestionarioRTRS({
 
                 return merged;
               });
-
-              // Executa o Self-Healing proativo no Supabase e no Dexie
-              if (healBatch.length > 0 && targetAuditId && !targetAuditId.startsWith('mock-')) {
-                const uniqueHeal = new Map<string, string>();
-                healBatch.forEach(h => uniqueHeal.set(h.pergunta_id, h.evidencia_url));
-                const nowIsoHeal = new Date().toISOString();
-                Promise.all(Array.from(uniqueHeal.entries()).map(async ([pId, evUrl]) => {
-                  try {
-                    await supabase
-                      .from('respostas_auditoria')
-                      .update({ evidencia_url: evUrl, updated_at: nowIsoHeal })
-                      .eq('auditoria_id', targetAuditId)
-                      .eq('pergunta_id', pId);
-                    await db.cached_respostas
-                      .where('auditoria_id')
-                      .equals(targetAuditId || '')
-                      .and(r => normalizePerguntaId(r.pergunta_id) === pId)
-                      .modify({ evidencia_url: evUrl, evidencia_uploaded_at: nowIsoHeal, data_envio: nowIsoHeal });
-                  } catch (hErr) {
-                    console.warn('[QuestionarioRTRS] Erro no auto-heal Supabase:', pId, hErr);
-                  }
-                })).then(() => {
-                  if (typeof window !== 'undefined') {
-                    window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', { detail: { auditoriaId: targetAuditId } }));
-                  }
-                });
-              }
 
               await bulkSaveRespostas(cacheBatch);
             }
@@ -898,11 +945,15 @@ export default function QuestionarioRTRS({
     }
   }, [respostas, propriedadeNome]);
 
-  const touchAuditoriaTimestamp = async (activeAuditId?: string | null, customTime?: string) => {
+  const touchAuditoriaTimestamp = async (
+    activeAuditId?: string | null,
+    customTime?: string,
+    options?: { explicitStatus?: string; skipRemoteAuditUpdate?: boolean }
+  ) => {
     const aid = activeAuditId || currentAuditoriaId;
     const nowIso = customTime || new Date().toISOString();
 
-        // 1. Armazenamento instantâneo em LocalStorage e no Dexie local (0ms)
+    // 1. Armazenamento instantâneo em LocalStorage e no Dexie local (0ms)
     try {
       const cleanName = (propriedadeNome || '').split('-')[0].trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
       if (cleanName) {
@@ -921,17 +972,27 @@ export default function QuestionarioRTRS({
 
     // 2. Persistir updated_at em tempo real no Supabase
     if (aid && !aid.startsWith('mock-') && !aid.startsWith('assigned-pend-')) {
-      supabase
-        .from('auditorias')
-        .update({ 
-          updated_at: nowIso,
-          status: modo === 'autoavaliacao' ? 'Autoavaliação' : 'Em Andamento',
-          ...(user?.id && modo !== 'autoavaliacao' ? { tecnico_responsavel_id: user.id } : {})
-        })
-        .eq('id', aid)
-        .then(({ error: aErr }: any) => {
-          if (aErr) console.warn('Aviso ao atualizar timestamp da auditoria:', aErr);
-        });
+      if (!options?.skipRemoteAuditUpdate) {
+        const preservedStatus =
+          options?.explicitStatus ||
+          (currentAuditoriaStatus === 'Aguardando Aprovação' || currentAuditoriaStatus === 'Certificada'
+            ? currentAuditoriaStatus
+            : modo === 'autoavaliacao'
+            ? 'Autoavaliação'
+            : 'Em Andamento');
+
+        supabase
+          .from('auditorias')
+          .update({
+            updated_at: nowIso,
+            status: preservedStatus,
+            ...(user?.id && modo !== 'autoavaliacao' ? { tecnico_responsavel_id: user.id } : {})
+          })
+          .eq('id', aid)
+          .then(({ error: aErr }: any) => {
+            if (aErr) console.warn('Aviso ao atualizar timestamp da auditoria:', aErr);
+          });
+      }
 
       if (propriedadeId && !propriedadeId.startsWith('mock-')) {
         supabase
@@ -977,12 +1038,22 @@ export default function QuestionarioRTRS({
     }
   ) => {
     const canonicalId = normalizePerguntaId(perguntaId);
+    const mutTs = Date.now();
+    lastMutationAtRef.current[canonicalId] = mutTs;
+    if (canonicalId !== perguntaId) {
+      lastMutationAtRef.current[perguntaId] = mutTs;
+    }
+
     const nowIso = updates.evidenciaUploadedAt || new Date().toISOString();
     const pergunta = perguntas.find(p => p.id === canonicalId || p.id === perguntaId);
     const numCrit = pergunta?.numero_criterio || '';
 
     const currentAns = respostasRef.current[canonicalId] || respostasRef.current[perguntaId] || respostas[canonicalId] || respostas[perguntaId] || {};
     const isRemovingEvidence = updates.evidenciaUrl === null;
+    if (isRemovingEvidence) {
+      markEvidenceDeleted(canonicalId);
+    }
+
     let nextEvidenciaUrl = currentAns.evidenciaUrl || null;
     if (updates.evidenciaUrl !== undefined) {
       nextEvidenciaUrl = updates.evidenciaUrl;
@@ -1000,19 +1071,31 @@ export default function QuestionarioRTRS({
       updated_at: nowIso
     };
 
+    const aliasKeysToClean = new Set<string>();
+    if (isRemovingEvidence) {
+      if (perguntaId !== canonicalId) aliasKeysToClean.add(perguntaId);
+      if (numCrit) {
+        aliasKeysToClean.add(numCrit);
+        aliasKeysToClean.add(`rtrs-criterio-${numCrit}`);
+      }
+    }
+
     // Atualização síncrona imediata da referência para eliminar concorrência do React 19
-    respostasRef.current = {
+    const nextRefMap = {
       ...respostasRef.current,
       [canonicalId]: nextStateForId,
-      ...(canonicalId !== perguntaId ? { [perguntaId]: nextStateForId } : {})
+      ...(!isRemovingEvidence && canonicalId !== perguntaId ? { [perguntaId]: nextStateForId } : {})
     };
+    aliasKeysToClean.forEach(k => { delete nextRefMap[k]; });
+    respostasRef.current = nextRefMap;
 
     // 1. Atualização instantânea da UI e LocalStorage
     setRespostas(prev => {
       const next = { ...prev, [canonicalId]: nextStateForId };
-      if (canonicalId !== perguntaId) {
+      if (!isRemovingEvidence && canonicalId !== perguntaId) {
         next[perguntaId] = nextStateForId;
       }
+      aliasKeysToClean.forEach(k => { delete next[k]; });
       try { localStorage.setItem(getCacheKey(), JSON.stringify(next)); } catch (e) {}
       return next;
     });
@@ -1114,26 +1197,45 @@ export default function QuestionarioRTRS({
               // Atualizar auditorias updated_at
               supabase.from('auditorias').update({ updated_at: nowIso }).eq('id', auditIdToUse).then(() => {});
 
-              // Se for remoção de evidência, expurga arquivos correspondentes do Storage no bucket evidencias
+              // Se for remoção de evidência, expurga arquivos correspondentes nos buckets evidencias e documentos-e-midias
               if (updates.evidenciaUrl === null) {
                 const prefix1 = `evidencia_${auditIdToUse}_${canonicalId}`;
                 const prefix2 = `${auditIdToUse}_${canonicalId}`;
-                const [res1, res2, res3] = await Promise.all([
+                const [res1, res2, res3, resSec1, resSec2] = await Promise.all([
                   supabase.storage.from('evidencias').list('', { search: prefix1 }),
                   supabase.storage.from('evidencias').list('', { search: prefix2 }),
-                  supabase.storage.from('evidencias').list('evidencias', { search: prefix2 })
+                  supabase.storage.from('evidencias').list('evidencias', { search: prefix2 }),
+                  supabase.storage.from('documentos-e-midias').list('', { search: prefix1 }),
+                  supabase.storage.from('documentos-e-midias').list('', { search: prefix2 })
                 ]);
                 const filesToDelete: string[] = [];
+                const secFilesToDelete: string[] = [];
                 if (res1.data) res1.data.forEach((f: any) => filesToDelete.push(f.name));
                 if (res2.data) res2.data.forEach((f: any) => filesToDelete.push(f.name));
                 if (res3.data) res3.data.forEach((f: any) => filesToDelete.push(`evidencias/${f.name}`));
-                if (currentAns.evidenciaUrl && typeof currentAns.evidenciaUrl === 'string' && currentAns.evidenciaUrl.includes('/evidencias/')) {
-                  const splitted = currentAns.evidenciaUrl.split('/evidencias/');
-                  if (splitted[1]) filesToDelete.push(decodeURIComponent(splitted[1].split('?')[0]));
+                if (resSec1.data) resSec1.data.forEach((f: any) => secFilesToDelete.push(f.name));
+                if (resSec2.data) resSec2.data.forEach((f: any) => secFilesToDelete.push(f.name));
+
+                if (currentAns.evidenciaUrl && typeof currentAns.evidenciaUrl === 'string') {
+                  const pubMatch = currentAns.evidenciaUrl.match(/\/storage\/v1\/object\/public\/([^/]+)\/(.+)/);
+                  if (pubMatch) {
+                    const bucketName = pubMatch[1];
+                    const pathInBucket = decodeURIComponent(pubMatch[2].split('?')[0]);
+                    if (bucketName === 'documentos-e-midias') {
+                      secFilesToDelete.push(pathInBucket);
+                    } else {
+                      filesToDelete.push(pathInBucket);
+                    }
+                  } else if (currentAns.evidenciaUrl.includes('/evidencias/')) {
+                    const splitted = currentAns.evidenciaUrl.split('/evidencias/');
+                    if (splitted[1]) filesToDelete.push(decodeURIComponent(splitted[1].split('?')[0]));
+                  }
                 }
-                if (filesToDelete.length > 0) {
-                  await supabase.storage.from('evidencias').remove([...new Set(filesToDelete)]);
-                }
+
+                await Promise.all([
+                  filesToDelete.length > 0 ? supabase.storage.from('evidencias').remove([...new Set(filesToDelete)]) : Promise.resolve(),
+                  secFilesToDelete.length > 0 ? supabase.storage.from('documentos-e-midias').remove([...new Set(secFilesToDelete)]) : Promise.resolve()
+                ]);
               }
 
               // Remover o item do db.sync_journal
@@ -1149,29 +1251,31 @@ export default function QuestionarioRTRS({
                 window.dispatchEvent(new CustomEvent('ms:audit-updated', { detail: { auditoriaId: auditIdToUse } }));
               }
 
-              // Sincronização em tempo real de pendências RTRS com o Portal do Produtor
-              try {
-                const targetPropId = propriedadeId || (await db.cached_auditorias.get(auditIdToUse))?.propriedade_id;
-                if (targetPropId && !targetPropId.startsWith('mock-') && pergunta?.numero_criterio) {
-                  const critTitulo = `Não conformidade - Critério ${pergunta.numero_criterio}`;
-                  if (nextStateForId.conforme === false && !nextStateForId.nao_se_aplica) {
-                    supabase.from('pendencias').upsert({
-                      propriedade_id: targetPropId,
-                      titulo: critTitulo,
-                      descricao: `Ação necessária para atender ao critério ${pergunta.numero_criterio}: "${pergunta.enunciado || pergunta.criterio}". Observação: ${nextStateForId.observacao || 'Nenhuma observação informada.'}`,
-                      status: 'Pendente',
-                      prazo: pergunta.ponderacao === 'Imediata' ? new Date(Date.now() + 15 * 86400000).toISOString().split('T')[0] : new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
-                      tecnico_responsavel_id: modo !== 'autoavaliacao' ? (user?.id || null) : null
-                    }, { onConflict: 'propriedade_id,titulo' }).then(() => {});
-                  } else if (nextStateForId.conforme === true || nextStateForId.nao_se_aplica) {
-                    supabase.from('pendencias').update({
-                      status: 'Resolvida',
-                      resolucao_descricao: 'Critério validado em conformidade pelo técnico.',
-                      updated_at: nowIso
-                    }).eq('propriedade_id', targetPropId).eq('titulo', critTitulo).then(() => {});
+              // Sincronização em tempo real de pendências RTRS apenas no fluxo técnico/auditoria
+              if (modo !== 'autoavaliacao') {
+                try {
+                  const targetPropId = propriedadeId || (await db.cached_auditorias.get(auditIdToUse))?.propriedade_id;
+                  if (targetPropId && !targetPropId.startsWith('mock-') && pergunta?.numero_criterio) {
+                    const critTitulo = `Não conformidade - Critério ${pergunta.numero_criterio}`;
+                    if (nextStateForId.conforme === false && !nextStateForId.nao_se_aplica) {
+                      supabase.from('pendencias').upsert({
+                        propriedade_id: targetPropId,
+                        titulo: critTitulo,
+                        descricao: `Ação necessária para atender ao critério ${pergunta.numero_criterio}: "${pergunta.enunciado || pergunta.criterio}". Observação: ${nextStateForId.observacao || 'Nenhuma observação informada.'}`,
+                        status: 'Pendente',
+                        prazo: pergunta.ponderacao === 'Imediata' ? new Date(Date.now() + 15 * 86400000).toISOString().split('T')[0] : new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
+                        tecnico_responsavel_id: user?.id || null
+                      }, { onConflict: 'propriedade_id,titulo' }).then(() => {});
+                    } else if (nextStateForId.conforme === true || nextStateForId.nao_se_aplica) {
+                      supabase.from('pendencias').update({
+                        status: 'Resolvida',
+                        resolucao_descricao: 'Critério validado em conformidade pelo técnico.',
+                        updated_at: nowIso
+                      }).eq('propriedade_id', targetPropId).eq('titulo', critTitulo).then(() => {});
+                    }
                   }
-                }
-              } catch (e) {}
+                } catch (e) {}
+              }
             } else {
               console.warn('[QuestionarioRTRS] Falha no upsert direto de resposta, SyncEngine assumirá em background:', dbErr);
             }
@@ -1199,7 +1303,6 @@ export default function QuestionarioRTRS({
 
   const handleOpenEvidencia = (url?: string | null, perguntaId?: string) => {
     if (!url || !url.trim()) return;
-    setImageLoadError(false);
     setActiveModalPerguntaId(perguntaId || null);
 
     const clean = cleanEvidenceUrl(url);
@@ -1325,6 +1428,12 @@ export default function QuestionarioRTRS({
       }
 
       const canonicalId = normalizePerguntaId(id);
+      const uploadStartedAt = Date.now();
+      clearEvidenceDeleted(canonicalId);
+      lastMutationAtRef.current[canonicalId] = uploadStartedAt;
+      if (canonicalId !== id) {
+        lastMutationAtRef.current[id] = uploadStartedAt;
+      }
       const nowIso = new Date().toISOString();
       const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
       const isImageFile = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'].includes(rawExt);
@@ -1400,6 +1509,8 @@ export default function QuestionarioRTRS({
         return next;
       });
 
+      const deviceOnlineNow = typeof navigator !== 'undefined' ? navigator.onLine : isOnline;
+
       // 3. Gravação Atômica no Unified WAL (recordAuditChange) com Blob 100% em memória + DataURL de segurança
       if (auditIdToUse) {
         await recordAuditChange({
@@ -1414,7 +1525,7 @@ export default function QuestionarioRTRS({
           storage_path: filePath,
           evidencia_url: previewUrl,
           numero_criterio: numCrit,
-          status: 'pending',
+          status: deviceOnlineNow ? 'syncing' : 'pending',
           created_at: Date.now(),
           updated_at: nowIso,
           attempts: 0
@@ -1430,12 +1541,12 @@ export default function QuestionarioRTRS({
         window.dispatchEvent(new CustomEvent('ms:outbox-changed'));
       }
 
-      const deviceOnlineNow = typeof navigator !== 'undefined' ? navigator.onLine : isOnline;
       if (deviceOnlineNow && auditIdToUse && !auditIdToUse.startsWith('mock-') && !auditIdToUse.startsWith('assigned-pend-')) {
         // 5. FAST-PATH ONLINE DIRETO E BLINDADO:
         // Envia imediatamente ao Storage + faz upsert em respostas_auditoria no mesmo fluxo.
         // Se houver oscilação de rede no meio do caminho, o item já está salvo no sync_journal e o SyncEngine assume!
         let directSuccess = false;
+        let cancelledByUserDelete = false;
         try {
           let finalRemoteUrl = '';
           const upRes = await supabase.storage
@@ -1467,7 +1578,20 @@ export default function QuestionarioRTRS({
             finalRemoteUrl = previewUrl;
           }
 
-          if (finalRemoteUrl) {
+          // Verifica se o usuário clicou em remover enquanto o upload estava em trânsito
+          if (
+            isEvidenceTombstoned(canonicalId) ||
+            (respostasRef.current[canonicalId]?.evidenciaUrl === null &&
+              (lastMutationAtRef.current[canonicalId] || 0) > uploadStartedAt)
+          ) {
+            cancelledByUserDelete = true;
+            await Promise.all([
+              supabase.storage.from('evidencias').remove([filePath]),
+              supabase.storage.from('documentos-e-midias').remove([filePath])
+            ]).catch(() => {});
+          }
+
+          if (finalRemoteUrl && !cancelledByUserDelete) {
             // Consulta o estado fresco atualizado no momento exato do upsert para eliminar condição de corrida
             const freshCached = await db.cached_respostas.get([auditIdToUse, canonicalId]);
             const freshState = respostas[canonicalId] || respostas[id] || {};
@@ -1519,59 +1643,67 @@ export default function QuestionarioRTRS({
             }
 
             if (!dbErr) {
-              directSuccess = true;
-              // Atualiza updated_at da auditoria remota
-              supabase.from('auditorias').update({ updated_at: nowIso }).eq('id', auditIdToUse).then(() => {});
+              if (
+                isEvidenceTombstoned(canonicalId) ||
+                (respostasRef.current[canonicalId]?.evidenciaUrl === null &&
+                  (lastMutationAtRef.current[canonicalId] || 0) > uploadStartedAt)
+              ) {
+                cancelledByUserDelete = true;
+              } else {
+                directSuccess = true;
+                // Atualiza updated_at da auditoria remota
+                supabase.from('auditorias').update({ updated_at: nowIso }).eq('id', auditIdToUse).then(() => {});
 
-              // Atualiza cache local com a URL pública definitiva e remove do sync_journal para zerar a fila imediatamente!
-              await db.cached_respostas.put({
-                auditoria_id: auditIdToUse,
-                pergunta_id: canonicalId,
-                conforme: freshConforme,
-                nao_se_aplica: freshNaoSeAplica,
-                observacoes: freshObservacoes,
-                evidencia_url: finalRemoteUrl,
-                numero_criterio: numCrit,
-                updated_at: nowIso,
-                evidencia_uploaded_at: nowIso,
-                data_envio: nowIso
-              });
-              await removeJournalItem(auditIdToUse, canonicalId);
-              if (canonicalId !== id) {
-                await removeJournalItem(auditIdToUse, id);
-              }
-              notifyOutboxChange();
+                // Atualiza cache local com a URL pública definitiva e remove do sync_journal para zerar a fila imediatamente!
+                await db.cached_respostas.put({
+                  auditoria_id: auditIdToUse,
+                  pergunta_id: canonicalId,
+                  conforme: freshConforme,
+                  nao_se_aplica: freshNaoSeAplica,
+                  observacoes: freshObservacoes,
+                  evidencia_url: finalRemoteUrl,
+                  numero_criterio: numCrit,
+                  updated_at: nowIso,
+                  evidencia_uploaded_at: nowIso,
+                  data_envio: nowIso
+                });
+                await removeJournalItem(auditIdToUse, canonicalId);
+                if (canonicalId !== id) {
+                  await removeJournalItem(auditIdToUse, id);
+                }
+                notifyOutboxChange();
 
-              setRespostas(prev => {
-                const curr = prev[canonicalId] || prev[id] || currentAns;
-                const updated = {
-                  ...prev,
-                  [canonicalId]: {
-                    ...curr,
-                    conforme: freshConforme,
-                    nao_se_aplica: freshNaoSeAplica,
-                    observacao: freshObservacoes,
-                    evidenciaUrl: finalRemoteUrl,
-                    evidencia_uploaded_at: nowIso,
-                    updated_at: nowIso
-                  }
-                };
-                if (canonicalId !== id) updated[id] = updated[canonicalId];
-                respostasRef.current = updated;
-                try { localStorage.setItem(getCacheKey(), JSON.stringify(updated)); } catch (e) {}
-                return updated;
-              });
+                setRespostas(prev => {
+                  const curr = prev[canonicalId] || prev[id] || currentAns;
+                  const updated = {
+                    ...prev,
+                    [canonicalId]: {
+                      ...curr,
+                      conforme: freshConforme,
+                      nao_se_aplica: freshNaoSeAplica,
+                      observacao: freshObservacoes,
+                      evidenciaUrl: finalRemoteUrl,
+                      evidencia_uploaded_at: nowIso,
+                      updated_at: nowIso
+                    }
+                  };
+                  if (canonicalId !== id) updated[id] = updated[canonicalId];
+                  respostasRef.current = updated;
+                  try { localStorage.setItem(getCacheKey(), JSON.stringify(updated)); } catch (e) {}
+                  return updated;
+                });
 
-              if (typeof window !== 'undefined') {
-                window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', {
-                  detail: { perguntaId: canonicalId, auditoriaId: auditIdToUse, timestamp: nowIso, url: finalRemoteUrl }
-                }));
-                window.dispatchEvent(new CustomEvent('ms:audit-updated', {
-                  detail: { auditoriaId: auditIdToUse }
-                }));
-                window.dispatchEvent(new CustomEvent('ms:sync-complete', {
-                  detail: { drainedCount: 1, errorCount: 0 }
-                }));
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', {
+                    detail: { perguntaId: canonicalId, auditoriaId: auditIdToUse, timestamp: nowIso, url: finalRemoteUrl }
+                  }));
+                  window.dispatchEvent(new CustomEvent('ms:audit-updated', {
+                    detail: { auditoriaId: auditIdToUse }
+                  }));
+                  window.dispatchEvent(new CustomEvent('ms:sync-complete', {
+                    detail: { drainedCount: 1, errorCount: 0 }
+                  }));
+                }
               }
             }
           }
@@ -1579,12 +1711,27 @@ export default function QuestionarioRTRS({
           console.warn('[QuestionarioRTRS] Oscilação no upload direto; SyncEngine assumirá em background:', directErr);
         }
 
+        if (!cancelledByUserDelete && !directSuccess) {
+          // Libera item no sync_journal para o SyncEngine processar em segundo plano
+          try {
+            const jItem = await db.sync_journal
+              .where('[auditoria_id+pergunta_id]')
+              .equals([auditIdToUse, canonicalId])
+              .first();
+            if (jItem?.id && jItem.status === 'syncing' && !jItem.is_explicit_delete) {
+              await db.sync_journal.update(jItem.id, { status: 'pending', updated_at: new Date().toISOString() });
+            }
+          } catch {}
+        }
+
         // Dispara também syncNow(true) para drenar quaisquer outros itens pendentes na fila
         syncEngine.syncNow(true);
-        if (directSuccess) {
-          success('Evidência sincronizada com sucesso na nuvem!');
-        } else {
-          success('Evidência anexada e sincronizando em segundo plano...');
+        if (!cancelledByUserDelete) {
+          if (directSuccess) {
+            success('Evidência sincronizada com sucesso na nuvem!');
+          } else {
+            success('Evidência anexada e sincronizando em segundo plano...');
+          }
         }
       } else {
         success('Evidência salva no aparelho. O envio ocorrerá automaticamente assim que a conexão for restabelecida.');
@@ -1598,21 +1745,35 @@ export default function QuestionarioRTRS({
   };
 
   const handleRemoveEvidencia = async (id: string) => {
-    const inputEl = document.getElementById(`file-input-${id}`) as HTMLInputElement | null;
-    if (inputEl) inputEl.value = '';
+    if (removingEvidenceId === id) return;
+    setRemovingEvidenceId(id);
 
-    // Exclusão Local-First Atômica (Dexie + Outbox + Supabase)
-    await persistRespostaTransactional(id, { evidenciaUrl: null });
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', { detail: { perguntaId: id } }));
-      window.dispatchEvent(new CustomEvent('ms:outbox-changed'));
-    }
+    try {
+      const canonicalId = normalizePerguntaId(id);
+      const inputEl = document.getElementById(`file-input-${id}`) as HTMLInputElement | null;
+      if (inputEl) inputEl.value = '';
 
-    const isDeviceOnline = isOnline && (typeof navigator !== 'undefined' ? navigator.onLine : true);
-    if (isDeviceOnline) {
-      info('Evidência removida com sucesso.');
-    } else {
-      info('Evidência removida do aparelho.');
+      if (activeModalPerguntaId && normalizePerguntaId(activeModalPerguntaId) === canonicalId) {
+        setFotoAmpliada(null);
+        setPdfAmpliado(null);
+        setActiveModalPerguntaId(null);
+      }
+
+      // Exclusão Local-First Atômica (Dexie + Outbox + Supabase + Tombstone)
+      await persistRespostaTransactional(id, { evidenciaUrl: null });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ms:evidence-uploaded', { detail: { perguntaId: canonicalId } }));
+        window.dispatchEvent(new CustomEvent('ms:outbox-changed'));
+      }
+
+      const isDeviceOnline = isOnline && (typeof navigator !== 'undefined' ? navigator.onLine : true);
+      if (isDeviceOnline) {
+        info('Evidência removida com sucesso.');
+      } else {
+        info('Evidência removida do aparelho.');
+      }
+    } finally {
+      setRemovingEvidenceId(null);
     }
   };
 
@@ -1776,6 +1937,7 @@ export default function QuestionarioRTRS({
     } catch (e) {}
 
     setSavingPartial(true);
+    isSubmittingRef.current = true;
     try {
       const activeId = await getOrCreateRealAuditoriaId();
 
@@ -1784,11 +1946,17 @@ export default function QuestionarioRTRS({
       }
 
       const nowIso = new Date().toISOString();
+      const createdAtMs = Date.now();
       const cacheBatch: any[] = [];
       const supabaseBatch: any[] = [];
+      const journalBatch: any[] = [];
+      const seenCanon = new Set<string>();
 
       for (const id of answeredIds) {
         const canonicalId = normalizePerguntaId(id);
+        if (seenCanon.has(canonicalId)) continue;
+        seenCanon.add(canonicalId);
+
         const ans = currentRespostas[canonicalId] || currentRespostas[id];
         const numCrit = perguntas.find(p => p.id === id || p.id === canonicalId)?.numero_criterio || '';
         const safeConforme = ans?.conforme ?? false;
@@ -1799,7 +1967,7 @@ export default function QuestionarioRTRS({
           safeEvUrl = null;
         }
 
-        await recordAuditChange({
+        journalBatch.push({
           auditoria_id: activeId,
           pergunta_id: canonicalId,
           conforme: safeConforme,
@@ -1807,8 +1975,8 @@ export default function QuestionarioRTRS({
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
           numero_criterio: numCrit,
-          status: 'pending',
-          created_at: Date.now(),
+          status: 'pending' as const,
+          created_at: createdAtMs,
           updated_at: nowIso,
           attempts: 0
         });
@@ -1839,25 +2007,9 @@ export default function QuestionarioRTRS({
 
       await bulkSaveRespostas(cacheBatch);
 
-      if (modo === 'auditoria') {
-        await enqueueMutation({
-          table: 'auditorias',
-          action: 'update',
-          match_key: { id: activeId },
-          payload: {
-            id: activeId,
-            status: 'Em Andamento',
-            updated_at: nowIso,
-            ...(user?.id ? { tecnico_responsavel_id: user.id } : {})
-          }
-        });
-      }
-
-      touchAuditoriaTimestamp(activeId, nowIso);
-
       const isDeviceOnline = isOnline && (typeof navigator !== 'undefined' ? navigator.onLine : true);
+      let onlineSynced = false;
 
-      // Fast Batch Upsert direto ao Supabase quando online
       if (isDeviceOnline && !activeId.startsWith('mock-') && supabaseBatch.length > 0) {
         try {
           const targetPropId = propriedadeId || (await db.cached_auditorias.get(activeId))?.propriedade_id;
@@ -1865,7 +2017,7 @@ export default function QuestionarioRTRS({
             await supabase.from('auditorias').upsert([{
               id: activeId,
               propriedade_id: targetPropId,
-              tecnico_responsavel_id: modo !== 'autoavaliacao' ? (user?.id || null) : null,
+              ...(modo !== 'autoavaliacao' && user?.id ? { tecnico_responsavel_id: user.id } : {}),
               status: modo === 'autoavaliacao' ? 'Autoavaliação' : 'Em Andamento',
               updated_at: nowIso
             }], { onConflict: 'id' });
@@ -1876,11 +2028,11 @@ export default function QuestionarioRTRS({
             .upsert(supabaseBatch, { onConflict: 'auditoria_id,pergunta_id' });
 
           if (!partErr) {
-            for (const sp of supabaseBatch) {
-              const jItem = await db.sync_journal.where('[auditoria_id+pergunta_id]').equals([sp.auditoria_id, sp.pergunta_id]).first();
-              if (jItem && !jItem.file_blob && jItem.id) {
-                await db.sync_journal.delete(jItem.id);
-              }
+            onlineSynced = true;
+            const journalRows = await db.sync_journal.where('auditoria_id').equals(activeId).toArray();
+            const idsToDelete = journalRows.filter(j => !j.file_blob && j.id).map(j => j.id!);
+            if (idsToDelete.length > 0) {
+              await db.sync_journal.bulkDelete(idsToDelete);
             }
             notifyOutboxChange();
           }
@@ -1889,12 +2041,33 @@ export default function QuestionarioRTRS({
         }
       }
 
+      if (!onlineSynced) {
+        await bulkRecordAuditChanges(journalBatch);
+        if (modo === 'auditoria') {
+          await enqueueMutation({
+            table: 'auditorias',
+            action: 'update',
+            match_key: { id: activeId },
+            payload: {
+              id: activeId,
+              status: 'Em Andamento',
+              updated_at: nowIso,
+              ...(user?.id ? { tecnico_responsavel_id: user.id } : {})
+            }
+          });
+        }
+      }
+
+      touchAuditoriaTimestamp(activeId, nowIso, { skipRemoteAuditUpdate: onlineSynced });
+
       const timeStr = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
       setLastSavedTime(timeStr);
 
-      if (isDeviceOnline) {
-        await syncEngine.syncNow(true);
+      if (onlineSynced) {
         success(`Rascunho salvo e sincronizado às ${timeStr}!`);
+      } else if (isDeviceOnline) {
+        syncEngine.syncNow(true);
+        success(`Rascunho salvo às ${timeStr} e sincronizando em segundo plano.`);
       } else {
         success(`Rascunho salvo no aparelho às ${timeStr}. O envio ocorrerá automaticamente assim que a conexão for restabelecida.`);
       }
@@ -1902,6 +2075,7 @@ export default function QuestionarioRTRS({
       console.error('Erro ao salvar rascunho:', err);
       error('Falha ao salvar rascunho: ' + (err.message || 'Erro local'));
     } finally {
+      isSubmittingRef.current = false;
       setSavingPartial(false);
     }
   };
@@ -1913,6 +2087,7 @@ export default function QuestionarioRTRS({
       return;
     }
 
+    isSubmittingRef.current = true;
     setLoading(true);
     const isDeviceOnline = isOnline && (typeof navigator !== 'undefined' ? navigator.onLine : true);
 
@@ -1939,10 +2114,12 @@ export default function QuestionarioRTRS({
       const scoreConformidade = aplicaveisCount > 0 ? Math.round((conformesCount / aplicaveisCount) * 100) : 100;
 
       const nowIso = new Date().toISOString();
+      const createdAtMs = Date.now();
       const cacheBatch: any[] = [];
       const supabaseBatch: any[] = [];
+      const journalBatch: any[] = [];
 
-      // Gravar todas as respostas no Unified WAL via recordAuditChange (Idempotente)
+      // Monta os lotes em memória (zero transações sequenciais no IndexedDB)
       for (const p of perguntas) {
         const canonicalId = normalizePerguntaId(p.id);
         const ans = currentRespostas[canonicalId] || currentRespostas[p.id];
@@ -1954,7 +2131,7 @@ export default function QuestionarioRTRS({
           safeEvUrl = null;
         }
 
-        await recordAuditChange({
+        journalBatch.push({
           auditoria_id: activeId,
           pergunta_id: canonicalId,
           conforme: safeConforme,
@@ -1962,8 +2139,8 @@ export default function QuestionarioRTRS({
           observacoes: safeObs,
           evidencia_url: safeEvUrl,
           numero_criterio: p.numero_criterio,
-          status: 'pending',
-          created_at: Date.now(),
+          status: 'pending' as const,
+          created_at: createdAtMs,
           updated_at: nowIso,
           attempts: 0
         });
@@ -1994,73 +2171,18 @@ export default function QuestionarioRTRS({
 
       await bulkSaveRespostas(cacheBatch);
 
-      // Enfileirar pendências automáticas APENAS para não-conformidades reais (exclui Não se Aplica)
       const naoConformes = perguntas.filter(p => {
         const canonicalId = normalizePerguntaId(p.id);
         const ans = currentRespostas[canonicalId] || currentRespostas[p.id];
         return ans && ans.conforme === false && !ans.nao_se_aplica;
       });
-      if (naoConformes.length > 0) {
-        let finalPropId = propriedadeId || propriedadeData?.id;
-        if (!finalPropId || finalPropId.startsWith('mock-')) {
-          try {
-            const { data: auditData } = await supabase
-              .from('auditorias')
-              .select('propriedade_id')
-              .eq('id', activeId)
-              .single();
-            finalPropId = auditData?.propriedade_id;
-          } catch {}
-        }
+      const conformesOuInaplicaveis = perguntas.filter(p => {
+        const canonicalId = normalizePerguntaId(p.id);
+        const ans = currentRespostas[canonicalId] || currentRespostas[p.id];
+        return ans && (ans.conforme === true || ans.nao_se_aplica === true);
+      });
 
-        if (finalPropId) {
-          for (const p of naoConformes) {
-            const canonicalId = normalizePerguntaId(p.id);
-            const ans = currentRespostas[canonicalId] || currentRespostas[p.id];
-            const lowPond = (p.ponderacao || '').toLowerCase();
-            const diasPrazo = lowPond.includes('imediat') ? 15 : lowPond.includes('curto') ? 60 : 120;
-            const pendPayload: any = {
-              propriedade_id: finalPropId,
-              titulo: `Não conformidade - Critério ${p.numero_criterio}`,
-              descricao: `Ação necessária para atender ao critério ${p.numero_criterio}: "${p.enunciado || p.criterio}". Observação registrada: ${ans?.observacao || 'Nenhuma'}`,
-              status: 'Pendente',
-              prazo: new Date(Date.now() + diasPrazo * 86400000).toISOString().split('T')[0],
-              criado_por: modo !== 'autoavaliacao' ? (user?.id || null) : null,
-              tecnico_responsavel_id: modo !== 'autoavaliacao' ? (user?.id || null) : null
-            };
-
-            await enqueueMutation({
-              table: 'pendencias',
-              action: 'upsert',
-              on_conflict: 'propriedade_id,titulo',
-              payload: pendPayload
-            });
-
-            if (isDeviceOnline && !finalPropId.startsWith('mock-')) {
-              try {
-                const { error: upPendErr } = await supabase
-                  .from('pendencias')
-                  .upsert(pendPayload, { onConflict: 'propriedade_id,titulo' });
-                if (upPendErr) {
-                  const fallbackPend = { ...pendPayload };
-                  delete fallbackPend.tecnico_responsavel_id;
-                  delete fallbackPend.criado_por;
-                  await supabase.from('pendencias').insert([fallbackPend]);
-                }
-              } catch (pendSyncErr) {
-                try {
-                  const fallbackPend = { ...pendPayload };
-                  delete fallbackPend.tecnico_responsavel_id;
-                  delete fallbackPend.criado_por;
-                  await supabase.from('pendencias').insert([fallbackPend]);
-                } catch {}
-              }
-            }
-          }
-        }
-      }
-
-      const nextStatus = modo === 'autoavaliacao' ? 'Concluída' : 'Aguardando Aprovação';
+      const nextStatus = modo === 'autoavaliacao' ? 'Autoavaliação' : 'Aguardando Aprovação';
 
       // Atualizar auditoria localmente no Dexie
       try {
@@ -2074,63 +2196,165 @@ export default function QuestionarioRTRS({
         console.warn('[QuestionarioRTRS] Aviso ao atualizar cached_auditorias localmente:', dexUpdErr);
       }
 
-      await enqueueMutation({
-        table: 'auditorias',
-        action: 'update',
-        match_key: { id: activeId },
-        payload: {
-          id: activeId,
-          status: nextStatus,
-          updated_at: nowIso
-        }
-      });
+      // Preparar lote de pendências (apenas fluxo técnico/auditoria)
+      let finalPropId = propriedadeId || propriedadeData?.id;
+      if (modo !== 'autoavaliacao' && (!finalPropId || finalPropId.startsWith('mock-')) && isDeviceOnline) {
+        try {
+          const { data: auditData } = await supabase
+            .from('auditorias')
+            .select('propriedade_id')
+            .eq('id', activeId)
+            .maybeSingle();
+          if (auditData?.propriedade_id) finalPropId = auditData.propriedade_id;
+        } catch {}
+      }
 
-      // Atualização direta no Supabase quando online (com batch upsert garantido!)
+      const pendenciasBatch = (modo !== 'autoavaliacao' && finalPropId && !finalPropId.startsWith('mock-'))
+        ? naoConformes.map(p => {
+            const canonicalId = normalizePerguntaId(p.id);
+            const ans = currentRespostas[canonicalId] || currentRespostas[p.id];
+            const lowPond = (p.ponderacao || '').toLowerCase();
+            const diasPrazo = lowPond.includes('imediat') ? 15 : lowPond.includes('curto') ? 60 : 120;
+            return {
+              propriedade_id: finalPropId,
+              titulo: `Não conformidade - Critério ${p.numero_criterio}`,
+              descricao: `Ação necessária para atender ao critério ${p.numero_criterio}: "${p.enunciado || p.criterio}". Observação registrada: ${ans?.observacao || 'Nenhuma'}`,
+              status: 'Pendente',
+              prazo: new Date(Date.now() + diasPrazo * 86400000).toISOString().split('T')[0],
+              criado_por: user?.id || null,
+              tecnico_responsavel_id: user?.id || null
+            };
+          })
+        : [];
+
+      const conformesTitulos = (modo !== 'autoavaliacao' && finalPropId && !finalPropId.startsWith('mock-'))
+        ? conformesOuInaplicaveis.map(p => `Não conformidade - Critério ${p.numero_criterio}`)
+        : [];
+
+      let onlineSuccess = false;
+
       if (isDeviceOnline && !activeId.startsWith('local-') && !activeId.startsWith('mock-')) {
         try {
-          const targetPropId = propriedadeId || propriedadeData?.id || (await db.cached_auditorias.get(activeId))?.propriedade_id;
+          // 1. Somente se houver fotos/arquivos pendentes no sync_journal para esta auditoria, drena antes
+          const pendingMediaForAudit = await db.sync_journal
+            .where('auditoria_id')
+            .equals(activeId)
+            .and(j => !!j.file_blob)
+            .toArray();
+
+          if (pendingMediaForAudit.length > 0) {
+            await syncEngine.syncNow(true);
+            const refreshedCached = await getCachedRespostasByAuditoria(activeId);
+            const refreshedMap = new Map(refreshedCached.map(r => [normalizePerguntaId(r.pergunta_id), r.evidencia_url]));
+            supabaseBatch.forEach(sp => {
+              const latestUrl = refreshedMap.get(sp.pergunta_id);
+              if (latestUrl && !String(latestUrl).startsWith('blob:')) {
+                sp.evidencia_url = latestUrl;
+              }
+            });
+          }
+
+          // 2. Garante auditoria pai com status final no Supabase
+          const targetPropId = finalPropId || (await db.cached_auditorias.get(activeId))?.propriedade_id;
           if (targetPropId && !targetPropId.startsWith('mock-')) {
             await supabase.from('auditorias').upsert([{
               id: activeId,
               propriedade_id: targetPropId,
-              tecnico_responsavel_id: modo !== 'autoavaliacao' ? (user?.id || null) : null,
+              ...(modo !== 'autoavaliacao' && user?.id ? { tecnico_responsavel_id: user.id } : {}),
               status: nextStatus,
-              data_auditoria: nowIso,
               updated_at: nowIso
             }], { onConflict: 'id' });
           }
 
-          // FAST BATCH UPSERT de todas as 115 respostas direto no Supabase em uma única requisição HTTP!
-          if (supabaseBatch.length > 0) {
-            const { error: batchErr } = await supabase
-              .from('respostas_auditoria')
-              .upsert(supabaseBatch, { onConflict: 'auditoria_id,pergunta_id' });
+          // 3. Upsert em lote paralelo: 115 respostas + pendências + baixa de conformes
+          const respostasPromise = supabaseBatch.length > 0
+            ? supabase.from('respostas_auditoria').upsert(supabaseBatch, { onConflict: 'auditoria_id,pergunta_id' })
+            : Promise.resolve({ error: null });
 
-            if (!batchErr) {
-              console.log(`[QuestionarioRTRS] Batch upsert de submissão (${supabaseBatch.length} respostas) gravado com sucesso no Supabase!`);
-              for (const sp of supabaseBatch) {
-                const jItem = await db.sync_journal.where('[auditoria_id+pergunta_id]').equals([sp.auditoria_id, sp.pergunta_id]).first();
-                if (jItem && !jItem.file_blob && jItem.id) {
-                  await db.sync_journal.delete(jItem.id);
-                }
-              }
-              notifyOutboxChange();
-            } else {
-              console.warn('[QuestionarioRTRS] Aviso no batch upsert de submissão:', batchErr);
-            }
+          const pendUpsertPromise = pendenciasBatch.length > 0
+            ? supabase.from('pendencias').upsert(pendenciasBatch, { onConflict: 'propriedade_id,titulo' })
+            : Promise.resolve({ error: null });
+
+          const pendResolvePromise = (conformesTitulos.length > 0 && finalPropId)
+            ? supabase
+                .from('pendencias')
+                .update({
+                  status: 'Resolvida',
+                  resolucao_descricao: 'Critério validado em conformidade pelo técnico.',
+                  updated_at: nowIso
+                })
+                .eq('propriedade_id', finalPropId)
+                .in('titulo', conformesTitulos)
+                .eq('status', 'Pendente')
+            : Promise.resolve({ error: null });
+
+          const [respsResult, pendResult] = await Promise.all([respostasPromise, pendUpsertPromise, pendResolvePromise]);
+
+          if (pendResult?.error && pendenciasBatch.length > 0) {
+            const fallbackPends = pendenciasBatch.map(({ tecnico_responsavel_id: _t, criado_por: _c, ...rest }) => rest);
+            await supabase.from('pendencias').upsert(fallbackPends, { onConflict: 'propriedade_id,titulo' });
+          }
+
+          if (!respsResult?.error) {
+            onlineSuccess = true;
+            // Limpa entradas sem mídia pendente no sync_journal e mutações redundantes desta auditoria
+            const [journalRows, mutRows] = await Promise.all([
+              db.sync_journal.where('auditoria_id').equals(activeId).toArray(),
+              db.outbox_mutations
+                .where('table')
+                .anyOf(['respostas_auditoria', 'auditorias', 'pendencias'])
+                .and(m => m.payload?.auditoria_id === activeId || m.payload?.id === activeId || (finalPropId && m.table === 'pendencias' && m.payload?.propriedade_id === finalPropId))
+                .toArray()
+            ]);
+
+            const jIdsToDelete = journalRows.filter(j => !j.file_blob && j.id).map(j => j.id!);
+            const mIdsToDelete = mutRows.filter(m => m.id).map(m => m.id!);
+            if (jIdsToDelete.length > 0) await db.sync_journal.bulkDelete(jIdsToDelete);
+            if (mIdsToDelete.length > 0) await db.outbox_mutations.bulkDelete(mIdsToDelete);
+            notifyOutboxChange();
           }
         } catch (supaAudErr) {
-          console.warn('[QuestionarioRTRS] Aviso ao atualizar status no Supabase:', supaAudErr);
+          console.warn('[QuestionarioRTRS] Falha no envio em lote online, enfileirando para contingência offline:', supaAudErr);
         }
       }
 
-      touchAuditoriaTimestamp(activeId, nowIso);
+      if (!onlineSuccess) {
+        await bulkRecordAuditChanges(journalBatch);
+        const mutsToEnqueue: any[] = pendenciasBatch.map(pendPayload => ({
+          table: 'pendencias',
+          action: 'upsert',
+          on_conflict: 'propriedade_id,titulo',
+          payload: pendPayload
+        }));
+        mutsToEnqueue.push({
+          table: 'auditorias',
+          action: 'update',
+          match_key: { id: activeId },
+          payload: {
+            id: activeId,
+            status: nextStatus,
+            updated_at: nowIso
+          }
+        });
+        await bulkEnqueueMutations(mutsToEnqueue);
+      }
+
+      touchAuditoriaTimestamp(activeId, nowIso, {
+        explicitStatus: nextStatus,
+        skipRemoteAuditUpdate: onlineSuccess
+      });
       setCurrentAuditoriaStatus(nextStatus);
       setHasUnsavedCriteriaAfterSubmit(false);
 
-      if (isDeviceOnline) {
-        await syncEngine.syncNow(true);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ms:audit-updated', { detail: { auditoriaId: activeId } }));
+      }
+
+      if (onlineSuccess) {
         success(modo === 'autoavaliacao' ? 'Autoavaliação concluída e sincronizada com sucesso!' : 'Vistoria RTRS submetida! Aguardando deliberação do Gestor.');
+      } else if (isDeviceOnline) {
+        syncEngine.syncNow(true);
+        success(modo === 'autoavaliacao' ? 'Autoavaliação salva e sincronizando em segundo plano!' : 'Vistoria RTRS submetida e sincronizando em segundo plano.');
       } else {
         success(
           modo === 'autoavaliacao'
@@ -2145,6 +2369,7 @@ export default function QuestionarioRTRS({
       console.error('Erro ao salvar auditoria:', err);
       error('Erro ao salvar auditoria: ' + (err.message || 'Erro local'));
     } finally {
+      isSubmittingRef.current = false;
       setLoading(false);
     }
   };
@@ -2152,10 +2377,12 @@ export default function QuestionarioRTRS({
   // Reatividade em tempo real: sincroniza com outros dispositivos ou quando o dreno offline termina
   useEffect(() => {
     const handleSyncComplete = () => {
+      if (isSubmittingRef.current) return;
       fetchExistingRespostasRef.current?.();
     };
 
     const handleVisibilityOrFocus = () => {
+      if (isSubmittingRef.current) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         fetchExistingRespostasRef.current?.();
       }
@@ -2274,6 +2501,9 @@ export default function QuestionarioRTRS({
             prodRow = pData;
           }
 
+          if (prodRow) {
+            setProducerOnboarding(prodRow);
+          }
           if (propRow || prodRow) {
             // Extrair centroide de geom se latitude/longitude não estiverem explícitos
             let latStr = propRow?.latitude ? String(propRow.latitude) : '';
@@ -2353,8 +2583,8 @@ export default function QuestionarioRTRS({
         } catch {}
       }
 
-      // 2. Persistir Etapa e atualizar Dexie cached_auditorias
-      if (targetPropId && fichaForm.etapa) {
+      // 2. Persistir Etapa e atualizar Dexie cached_auditorias (apenas técnico/gestor altera etapa oficial)
+      if (modo !== 'autoavaliacao' && targetPropId && fichaForm.etapa) {
         await persistFarmEtapa(targetPropId, targetAudId || '', fichaForm.etapa as any);
       }
 
@@ -2362,7 +2592,7 @@ export default function QuestionarioRTRS({
         try {
           const existingAud = await db.cached_auditorias.get(targetAudId);
           await db.cached_auditorias.update(targetAudId, {
-            etapa: fichaForm.etapa,
+            ...(modo !== 'autoavaliacao' ? { etapa: fichaForm.etapa } : {}),
             ultima_alteracao_at: nowIso,
             updated_at: nowIso,
             propriedades: {
@@ -2374,7 +2604,7 @@ export default function QuestionarioRTRS({
               codigo_sigef: fichaForm.matricula,
               municipio: fichaForm.municipio,
               area_soja_ha: fichaForm.area_soja_ha ? parseFloat(fichaForm.area_soja_ha) : null,
-              etapa: fichaForm.etapa,
+              ...(modo !== 'autoavaliacao' ? { etapa: fichaForm.etapa } : {}),
               updated_at: nowIso
             } as any
           });
@@ -2390,7 +2620,7 @@ export default function QuestionarioRTRS({
           codigo_car: fichaForm.codigo_car.trim() || null,
           codigo_sigef: fichaForm.matricula.trim() || null,
           area_soja_ha: fichaForm.area_soja_ha ? parseFloat(fichaForm.area_soja_ha) : null,
-          etapa: fichaForm.etapa,
+          ...(modo !== 'autoavaliacao' ? { etapa: fichaForm.etapa } : {}),
           updated_at: nowIso
         };
 
@@ -2413,8 +2643,8 @@ export default function QuestionarioRTRS({
             .eq('id', targetPropId);
         }
 
-        // Atualizar etapa na auditoria se aplicável
-        if (targetAudId && !targetAudId.startsWith('mock-') && !targetAudId.startsWith('local-')) {
+        // Atualizar etapa na auditoria apenas para fluxo técnico/gestor
+        if (modo !== 'autoavaliacao' && targetAudId && !targetAudId.startsWith('mock-') && !targetAudId.startsWith('local-')) {
           await supabase
             .from('auditorias')
             .update({ etapa: fichaForm.etapa, updated_at: nowIso })
@@ -2505,7 +2735,11 @@ export default function QuestionarioRTRS({
     ) {
       // Transição quando o técnico acaba de responder o último item pendente na sessão
       setActiveMainTab('resumo');
-      success('Todos os 115 critérios foram respondidos! Confira o Resumo & Score RTRS para submeter a vistoria.');
+      success(
+        modo === 'autoavaliacao'
+          ? 'Todos os 115 critérios foram respondidos! Confira o Resumo & Score RTRS para concluir sua autoavaliação.'
+          : 'Todos os 115 critérios foram respondidos! Confira o Resumo & Score RTRS para submeter a vistoria.'
+      );
     }
 
     prevRespondidasCountRef.current = totalRespondidas;
@@ -2514,97 +2748,106 @@ export default function QuestionarioRTRS({
   const isAwaitingManager = currentAuditoriaStatus === 'Aguardando Aprovação' || currentAuditoriaStatus === 'Em Análise';
   const isCertified = currentAuditoriaStatus === 'Certificada';
 
-  return createPortal(
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex justify-center items-center p-0 sm:p-4 overflow-y-auto animate-fadeIn">
-      <div className="bg-slate-50 w-full max-w-4xl h-full sm:h-auto sm:max-h-[92vh] rounded-none sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden border-0 sm:border sm:border-emerald-100">
-        
-        {/* Cabeçalho Verde da Central Única da Fazenda */}
-        <div className="bg-emerald-800 text-white px-3 py-2.5 sm:px-6 sm:py-3.5 flex items-center justify-between shrink-0 shadow-sm">
-          <div className="min-w-0 flex-1 pr-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[9px] sm:text-[10px] font-extrabold tracking-wider text-emerald-200 uppercase bg-emerald-900/60 px-2 py-0.5 rounded border border-emerald-700/50">
-                {modo === 'autoavaliacao' ? 'Autoavaliação do Produtor' : 'Central Única da Fazenda • Vistoria RTRS'}
-              </span>
-              <span className={`text-[9px] sm:text-[10px] font-black uppercase px-2 py-0.5 rounded border ${
-                isCertified
-                  ? 'bg-emerald-400 text-emerald-950 border-emerald-300'
-                  : isAwaitingManager
-                  ? 'bg-amber-400 text-amber-950 border-amber-300'
-                  : 'bg-white/15 text-white border-white/20'
-              }`}>
-                {isCertified ? 'Certificada RTRS' : isAwaitingManager ? 'Aguardando Aprovação' : currentAuditoriaStatus}
+  return (
+    <>
+      <AuditWorkspaceShell
+        contextLabel={modo === 'autoavaliacao' ? 'Autoavaliação do Produtor' : 'Vistoria Técnica RTRS'}
+        propriedadeNome={fichaForm.nome_fazenda || propriedadeNome}
+        municipio={fichaForm.municipio}
+        produtorNome={fichaForm.nome_produtor}
+        etapa={fichaForm.etapa}
+        status={isCertified ? 'Certificada' : isAwaitingManager ? 'Aguardando Aprovação' : currentAuditoriaStatus}
+        auditoriaId={currentAuditoriaId}
+        propriedadeId={propriedadeId}
+        activeTab={activeMainTab}
+        onTabChange={setActiveMainTab}
+        scorePercent={scoreConformidadeAtual}
+        answeredCount={totalRespondidas}
+        totalCount={totalPerguntas || 115}
+        onboardingAlertsCount={
+          Array.isArray(producerOnboarding?.onboarding_alertas)
+            ? producerOnboarding.onboarding_alertas.length
+            : 0
+        }
+        onClose={onClose}
+        footer={
+          <div className="px-3 py-2.5 sm:px-6 sm:py-4 bg-white border-t border-slate-200 shrink-0 flex flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-slate-500 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+              <span className="font-semibold text-slate-600 truncate text-[11px] sm:text-xs">
+                {lastSavedTime ? `Salvo automaticamente às ${lastSavedTime}` : 'Salvo automaticamente em tempo real'}
               </span>
             </div>
-            <h2 className="text-sm sm:text-xl font-black text-white mt-0.5 leading-tight truncate">
-              {fichaForm.nome_fazenda || propriedadeNome}
-            </h2>
+
+            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              <button
+                type="button"
+                id="btn-fechar-questionario"
+                onClick={onClose}
+                className="px-3.5 sm:px-5 py-2 sm:py-2.5 bg-white hover:bg-slate-100 text-slate-700 rounded-xl sm:rounded-2xl font-extrabold text-xs border border-slate-300 transition-all duration-300 hover:scale-102 active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center"
+              >
+                <span>Fechar</span>
+              </button>
+
+              {activeMainTab !== 'criterios' ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveMainTab('criterios')}
+                  className="px-3.5 sm:px-4 py-2 sm:py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl sm:rounded-2xl font-extrabold text-xs border border-slate-300/80 transition-all duration-300 hover:scale-102 active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="hidden sm:inline">Ir aos Critérios ({totalRespondidas}/{totalPerguntas || 115})</span>
+                  <span className="sm:hidden">Critérios</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveMainTab('resumo')}
+                  className="px-3.5 sm:px-4 py-2 sm:py-2.5 bg-emerald-50 hover:bg-emerald-100 text-[#1B7547] rounded-xl sm:rounded-2xl font-extrabold text-xs border border-emerald-200 transition-all duration-300 hover:scale-102 active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center gap-1.5"
+                >
+                  <Award className="w-3.5 h-3.5 text-[#C59B27] shrink-0" />
+                  <span className="hidden sm:inline">Ver Score & Resumo ({scoreConformidadeAtual}%)</span>
+                  <span className="sm:hidden">Score ({scoreConformidadeAtual}%)</span>
+                </button>
+              )}
+
+              {totalRespondidas < totalPerguntas ? (
+                <button
+                  type="button"
+                  onClick={handleGoToNextPending}
+                  className="group relative px-4 sm:px-5 py-2 sm:py-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 text-white rounded-xl sm:rounded-2xl font-extrabold text-xs shadow-md shadow-amber-600/20 hover:shadow-xl hover:scale-102 active:scale-95 transition-all duration-300 flex items-center justify-center gap-1.5 cursor-pointer overflow-hidden"
+                >
+                  <span className="absolute inset-0 w-full h-full bg-white/20 -translate-x-full group-hover:translate-x-full transition-transform duration-1000 ease-out pointer-events-none" />
+                  <ArrowRight className="w-3.5 h-3.5 shrink-0 transition-transform group-hover:translate-x-1 duration-300" />
+                  <span>
+                    Próximo Pendente ({totalPerguntas - totalRespondidas})
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSubmit}
+                  disabled={loading || loadingPerguntas || perguntas.length === 0}
+                  className="group relative px-5 sm:px-6 py-2 sm:py-2.5 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white rounded-xl sm:rounded-2xl font-extrabold text-xs shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-102 active:scale-95 transition-all duration-300 flex justify-center items-center gap-2 disabled:opacity-60 cursor-pointer overflow-hidden"
+                >
+                  <span className="absolute inset-0 w-full h-full bg-white/20 -translate-x-full group-hover:translate-x-full transition-transform duration-1000 ease-out pointer-events-none" />
+                  {loading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{modo === 'autoavaliacao' ? 'Salvando...' : 'Submetendo...'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 transition-transform group-hover:scale-110 duration-300" />
+                      <span>{modo === 'autoavaliacao' ? 'Concluir Autoavaliação' : 'Submeter Vistoria RTRS'}</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
-          
-          <div className="flex items-center gap-2 shrink-0">
-            <ExportarPdfButton
-              auditoriaId={currentAuditoriaId}
-              propriedadeId={propriedadeId}
-              propriedadeNome={fichaForm.nome_fazenda || propriedadeNome}
-              status={currentAuditoriaStatus}
-              variant="header"
-            />
-            <button id="btn-fechar-x" onClick={onClose} aria-label="Fechar Central da Fazenda" title="Fechar Central da Fazenda" className="p-1.5 sm:p-2 hover:bg-emerald-700/60 rounded-xl transition-colors text-emerald-100 hover:text-white cursor-pointer shrink-0">
-              <X className="w-5 h-5 sm:w-6 sm:h-6" />
-            </button>
-          </div>
-        </div>
-
-        {/* Barra de Abas Superiores Unificada (3 Abas Claras e Diretas) */}
-        <div className="bg-white border-b border-slate-200 px-2 sm:px-6 py-2 shrink-0 grid grid-cols-3 gap-1.5 sm:gap-2.5 shadow-2xs">
-          <button
-            type="button"
-            onClick={() => setActiveMainTab('resumo')}
-            className={`px-2 py-2 sm:px-3.5 sm:py-2.5 rounded-xl font-extrabold text-[10px] sm:text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer border ${
-              activeMainTab === 'resumo'
-                ? 'bg-[#1B7547] text-white border-[#1B7547] shadow-sm ring-2 ring-[#1B7547]/20'
-                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            <Award className={`w-3.5 h-3.5 shrink-0 ${activeMainTab === 'resumo' ? 'text-[#C59B27]' : 'text-amber-600'}`} />
-            <span className="truncate">1. Resumo & Score</span>
-            <span className={`inline-flex px-1.5 py-0.5 rounded-full text-[10px] font-mono font-black ${
-              activeMainTab === 'resumo' ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'
-            }`}>
-              {scoreConformidadeAtual}%
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveMainTab('criterios')}
-            className={`px-2 py-2 sm:px-3.5 sm:py-2.5 rounded-xl font-extrabold text-[10px] sm:text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer border ${
-              activeMainTab === 'criterios'
-                ? 'bg-[#1B7547] text-white border-[#1B7547] shadow-sm ring-2 ring-[#1B7547]/20'
-                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            <ClipboardList className={`w-3.5 h-3.5 shrink-0 ${activeMainTab === 'criterios' ? 'text-emerald-200' : 'text-emerald-700'}`} />
-            <span className="truncate">2. Critérios (115)</span>
-            <span className={`inline-flex px-1.5 py-0.5 rounded-full text-[10px] font-mono font-black ${
-              activeMainTab === 'criterios' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'
-            }`}>
-              {totalRespondidas}/{totalPerguntas || 115}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveMainTab('ficha')}
-            className={`px-2 py-2 sm:px-3.5 sm:py-2.5 rounded-xl font-extrabold text-[10px] sm:text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer border ${
-              activeMainTab === 'ficha'
-                ? 'bg-[#1B7547] text-white border-[#1B7547] shadow-sm ring-2 ring-[#1B7547]/20'
-                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            <Building2 className={`w-3.5 h-3.5 shrink-0 ${activeMainTab === 'ficha' ? 'text-emerald-200' : 'text-slate-600'}`} />
-            <span className="truncate">3. Ficha Cadastral</span>
-          </button>
-        </div>
+        }
+      >
 
         {/* CONTEÚDO DA ABA 1: RESUMO & SUBMISSÃO (SCORE RTRS) */}
         {activeMainTab === 'resumo' && (
@@ -2638,29 +2881,17 @@ export default function QuestionarioRTRS({
 
             {/* Banner Informativo quando já submetido ao Gestor */}
             {isAwaitingManager && (
-              <div className="bg-amber-50/90 border border-amber-300 rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs">
-                <div className="flex items-center gap-3">
-                  <div className="p-2.5 bg-amber-100 text-amber-800 rounded-xl border border-amber-300 shrink-0">
-                    <Clock className="w-5 h-5 text-amber-700" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs sm:text-sm font-black text-amber-950">
-                      Vistoria Submetida • Aguardando Deliberação do Gestor
-                    </h4>
-                    <p className="text-[11px] sm:text-xs text-amber-800 font-medium mt-0.5">
-                      O relatório RTRS ({scoreConformidadeAtual}% de conformidade) já foi enviado para análise. Caso altere algum critério, clique em "Reenviar / Atualizar Vistoria RTRS" abaixo.
-                    </p>
-                  </div>
+              <div className="bg-amber-50/90 border border-amber-300 rounded-2xl p-3.5 sm:p-4 flex items-center gap-3 shadow-2xs">
+                <div className="p-2.5 bg-amber-100 text-amber-800 rounded-xl border border-amber-300 shrink-0">
+                  <Clock className="w-5 h-5 text-amber-700" />
                 </div>
-                <div className="shrink-0 w-full sm:w-auto">
-                  <ExportarPdfButton
-                    auditoriaId={currentAuditoriaId}
-                    propriedadeId={propriedadeId}
-                    propriedadeNome={fichaForm.nome_fazenda || propriedadeNome}
-                    status={currentAuditoriaStatus}
-                    variant="primary"
-                    className="w-full sm:w-auto"
-                  />
+                <div>
+                  <h4 className="text-xs sm:text-sm font-black text-amber-950">
+                    Vistoria Submetida • Aguardando Deliberação do Gestor
+                  </h4>
+                  <p className="text-[11px] sm:text-xs text-amber-800 font-medium mt-0.5">
+                    O relatório RTRS ({scoreConformidadeAtual}% de conformidade) já foi enviado para análise. Para baixar o PDF oficial, utilize o botão "Exportar PDF" no cabeçalho acima.
+                  </p>
                 </div>
               </div>
             )}
@@ -2674,6 +2905,8 @@ export default function QuestionarioRTRS({
               onBackToQuestions={() => setActiveMainTab('criterios')}
               onSubmitAuditoria={handleSubmit}
               isSubmitting={loading}
+              submitLabel={modo === 'autoavaliacao' ? 'Concluir Autoavaliação' : undefined}
+              submittingLabel={modo === 'autoavaliacao' ? 'Salvando Autoavaliação...' : undefined}
               etapa={fichaForm.etapa || (modo === 'autoavaliacao' ? 'Autoavaliação do Produtor' : 'Auditoria In Loco')}
             />
           </div>
@@ -2750,13 +2983,23 @@ export default function QuestionarioRTRS({
                     <label className="text-[10px] font-extrabold text-slate-600 uppercase">Etapa do Ciclo RTRS</label>
                     <select
                       value={fichaForm.etapa}
+                      disabled={modo === 'autoavaliacao'}
                       onChange={e => setFichaForm(prev => ({ ...prev, etapa: e.target.value }))}
-                      className="w-full px-3 py-2 bg-slate-50/70 focus:bg-white border border-slate-200 rounded-xl text-xs sm:text-sm font-extrabold text-emerald-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none cursor-pointer transition-all"
+                      className={`w-full px-3 py-2 border border-slate-200 rounded-xl text-xs sm:text-sm font-extrabold transition-all ${
+                        modo === 'autoavaliacao'
+                          ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                          : 'bg-slate-50/70 focus:bg-white text-emerald-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none cursor-pointer'
+                      }`}
                     >
                       <option value="Prospecção">1. Prospecção</option>
                       <option value="Auditoria Prévia">2. Auditoria Prévia</option>
                       <option value="Auditoria Oficial">3. Auditoria Oficial</option>
                     </select>
+                    {modo === 'autoavaliacao' && (
+                      <span className="text-[10px] text-slate-500 font-medium block">
+                        Etapa oficial definida pela Gestão / Auditoria
+                      </span>
+                    )}
                   </div>
 
                   <div className="space-y-1">
@@ -2921,6 +3164,13 @@ export default function QuestionarioRTRS({
                 </div>
               </div>
             </form>
+
+            <ProducerOnboardingSummary
+              onboardingConcluido={producerOnboarding?.onboarding_concluido}
+              onboardingRespostas={producerOnboarding?.onboarding_respostas}
+              onboardingAlertas={producerOnboarding?.onboarding_alertas}
+              producerName={fichaForm.nome_produtor}
+            />
           </div>
         )}
 
@@ -3043,7 +3293,14 @@ export default function QuestionarioRTRS({
 
             {/* Status Pill com Dimensão Rígida e Cross-Fade Suave (min-w-[145px] justify-center) */}
             <div className="relative inline-flex items-center shrink-0">
-              {isOnline ? (
+              {loading ? (
+                <span className="inline-flex items-center justify-center gap-1.5 h-6 min-w-[155px] px-2.5 rounded-full text-[10px] sm:text-[11px] font-extrabold leading-none border shrink-0 bg-emerald-100 text-emerald-900 border-emerald-300 shadow-xs select-none">
+                  <Loader2 className="w-3.5 h-3.5 flex-shrink-0 animate-spin text-emerald-700" />
+                  <span className="truncate leading-none">
+                    {modo === 'autoavaliacao' ? 'Concluindo envio...' : 'Submetendo vistoria...'}
+                  </span>
+                </span>
+              ) : isOnline ? (
                 <span
                   className={`inline-flex items-center justify-center gap-1.5 h-6 min-w-[145px] px-2.5 rounded-full text-[10px] sm:text-[11px] font-extrabold leading-none border shrink-0 transition-opacity duration-200 ease-in-out select-none ${
                     isSyncing
@@ -3069,7 +3326,7 @@ export default function QuestionarioRTRS({
             </div>
 
             {/* Contador Reativo da Fila Local com Dimensão Estabilizada */}
-            {pendingCounts.total > 0 && (
+            {!loading && pendingCounts.total > 0 && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -3142,7 +3399,8 @@ export default function QuestionarioRTRS({
             <div className="py-16 text-center text-gray-500 font-medium">Nenhum critério nesta seção.</div>
           ) : (
             perguntasFiltradas.map((pergunta) => {
-              const resposta = respostas[pergunta.id];
+              const canonPerguntaId = normalizePerguntaId(pergunta.id);
+              const resposta = respostas[canonPerguntaId] || respostas[pergunta.id];
               const isConforme = resposta?.conforme === true && !resposta?.nao_se_aplica;
               const isNaoConforme = resposta?.conforme === false && !resposta?.nao_se_aplica;
               const isNaoSeAplica = !!resposta?.nao_se_aplica;
@@ -3404,7 +3662,19 @@ export default function QuestionarioRTRS({
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
                                 <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                                <button type="button" title="Remover e anexar novamente" onClick={() => handleRemoveEvidencia(pergunta.id)} className="text-gray-400 hover:text-red-500 transition-colors p-1 rounded-lg hover:bg-red-50 cursor-pointer"><X className="w-4 h-4" /></button>
+                                <button
+                                  type="button"
+                                  disabled={removingEvidenceId === pergunta.id}
+                                  title="Remover e anexar novamente"
+                                  onClick={() => handleRemoveEvidencia(pergunta.id)}
+                                  className="text-gray-400 hover:text-red-500 transition-colors p-1 rounded-lg hover:bg-red-50 cursor-pointer disabled:opacity-50"
+                                >
+                                  {removingEvidenceId === pergunta.id ? (
+                                    <Loader2 className="w-4 h-4 animate-spin text-red-500" />
+                                  ) : (
+                                    <X className="w-4 h-4" />
+                                  )}
+                                </button>
                               </div>
                             </div>
                           )}
@@ -3421,234 +3691,26 @@ export default function QuestionarioRTRS({
 
           </>
         )}
-                {/* Rodapé Único e Inteligente: Salvamento Automático & Submissão 100% */}
-        <div className="px-3 py-2.5 sm:px-6 sm:py-4 bg-white border-t border-slate-200 shrink-0 flex flex-row items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs text-slate-500 min-w-0">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-            <span className="font-semibold text-slate-600 truncate text-[11px] sm:text-xs">
-              {lastSavedTime ? `Salvo automaticamente às ${lastSavedTime}` : 'Salvo automaticamente em tempo real'}
-            </span>
-          </div>
+      </AuditWorkspaceShell>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <button
-              type="button"
-              id="btn-fechar-questionario"
-              onClick={onClose}
-              className="px-3.5 sm:px-5 py-2 sm:py-2.5 bg-white hover:bg-slate-100 text-slate-700 rounded-xl sm:rounded-2xl font-extrabold text-xs border border-slate-300 transition-all duration-300 hover:scale-102 active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center"
-            >
-              <span>Fechar</span>
-            </button>
-
-            {activeMainTab !== 'criterios' ? (
-              <button
-                type="button"
-                onClick={() => setActiveMainTab('criterios')}
-                className="px-3.5 sm:px-4 py-2 sm:py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl sm:rounded-2xl font-extrabold text-xs border border-slate-300/80 transition-all duration-300 hover:scale-102 active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center gap-1.5"
-              >
-                <RotateCcw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span className="hidden sm:inline">Ir aos Critérios ({totalRespondidas}/{totalPerguntas || 115})</span>
-                <span className="sm:hidden">Critérios</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setActiveMainTab('resumo')}
-                className="px-3.5 sm:px-4 py-2 sm:py-2.5 bg-emerald-50 hover:bg-emerald-100 text-[#1B7547] rounded-xl sm:rounded-2xl font-extrabold text-xs border border-emerald-200 transition-all duration-300 hover:scale-102 active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center gap-1.5"
-              >
-                <Award className="w-3.5 h-3.5 text-[#C59B27] shrink-0" />
-                <span className="hidden sm:inline">Ver Score & Resumo ({scoreConformidadeAtual}%)</span>
-                <span className="sm:hidden">Score ({scoreConformidadeAtual}%)</span>
-              </button>
-            )}
-
-            {/* Enquanto houver critérios sem resposta, exibe 'Próximo Pendente' */}
-            {totalRespondidas < totalPerguntas ? (
-              <button
-                type="button"
-                onClick={handleGoToNextPending}
-                className="group relative px-4 sm:px-5 py-2 sm:py-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 text-white rounded-xl sm:rounded-2xl font-extrabold text-xs shadow-md shadow-amber-600/20 hover:shadow-xl hover:scale-102 active:scale-95 transition-all duration-300 flex items-center justify-center gap-1.5 cursor-pointer overflow-hidden"
-              >
-                <span className="absolute inset-0 w-full h-full bg-white/20 -translate-x-full group-hover:translate-x-full transition-transform duration-1000 ease-out pointer-events-none" />
-                <ArrowRight className="w-3.5 h-3.5 shrink-0 transition-transform group-hover:translate-x-1 duration-300" />
-                <span>
-                  Próximo Pendente ({totalPerguntas - totalRespondidas})
-                </span>
-              </button>
-            ) : (
-              /* Liberado exclusivamente com 100% dos indicadores preenchidos */
-              <button
-                type="button"
-                onClick={handleSubmit}
-                disabled={loading || loadingPerguntas || perguntas.length === 0}
-                className="group relative px-5 sm:px-6 py-2 sm:py-2.5 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white rounded-xl sm:rounded-2xl font-extrabold text-xs shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-102 active:scale-95 transition-all duration-300 flex justify-center items-center gap-2 disabled:opacity-60 cursor-pointer overflow-hidden"
-              >
-                <span className="absolute inset-0 w-full h-full bg-white/20 -translate-x-full group-hover:translate-x-full transition-transform duration-1000 ease-out pointer-events-none" />
-                {loading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Submetendo...</span>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 transition-transform group-hover:scale-110 duration-300" />
-                    <span>Submeter Vistoria RTRS</span>
-                  </>
-                )}
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Modal Lightbox de Foto Ampliada em Portal z-[9999] */}
-      {fotoAmpliada && createPortal(
-        <div 
-          className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-fadeIn transition-all" 
-          onClick={() => {
-            setFotoAmpliada(null);
-            setImageLoadError(false);
-            setIsRecoveringEvidence(false);
-          }}
-        >
-          <div 
-            className="relative max-w-4xl max-h-[90vh] flex flex-col items-center bg-slate-900/90 p-4 rounded-3xl border border-slate-700 shadow-2xl" 
-            onClick={e => e.stopPropagation()}
-          >
-            <button 
-              type="button" 
-              onClick={() => {
-                setFotoAmpliada(null);
-                setImageLoadError(false);
-                setIsRecoveringEvidence(false);
-              }} 
-              className="absolute -top-3 -right-3 text-white bg-slate-800 hover:bg-slate-700 p-2 rounded-full transition-all cursor-pointer shadow-xl border border-slate-600 z-10"
-              title="Fechar"
-            >
-              <X className="w-5 h-5" />
-            </button>
-
-            <div className="relative max-h-[75vh] overflow-hidden rounded-2xl flex items-center justify-center bg-slate-950 min-w-[320px] min-h-[240px]">
-              {isRecoveringEvidence ? (
-                <div className="p-8 text-center text-slate-400 flex flex-col items-center gap-2">
-                  <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
-                  <span className="text-xs font-bold">Localizando arquivo de evidência...</span>
-                </div>
-              ) : imageLoadError ? (
-                <div className="p-8 text-center max-w-md bg-slate-900/95 rounded-2xl border border-red-500/40">
-                  <AlertCircle className="w-10 h-10 text-red-400 mx-auto mb-2" />
-                  <p className="font-extrabold text-sm text-red-300 mb-1">Prévia Indisponível no Momento</p>
-                  <p className="text-xs text-slate-400 mb-4">
-                    O arquivo de imagem local não pôde ser carregado diretamente nesta sessão.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setIsRecoveringEvidence(true);
-                      setImageLoadError(false);
-                      const recovered = await resolveEvidenceUrlAsync({
-                        url: fotoAmpliada,
-                        auditoriaId: currentAuditoriaId || auditoriaId,
-                        perguntaId: activeModalPerguntaId
-                      });
-                      setIsRecoveringEvidence(false);
-                      if (recovered && recovered !== fotoAmpliada) {
-                        setFotoAmpliada(recovered);
-                      } else {
-                        setImageLoadError(true);
-                      }
-                    }}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-sm transition-all cursor-pointer"
-                  >
-                    Tentar Recarregar Evidência
-                  </button>
-                </div>
-              ) : (
-                <img 
-                  src={fotoAmpliada} 
-                  alt="Evidência Ampliada" 
-                  onError={async () => {
-                    console.warn('[QuestionarioRTRS] Erro ao carregar fotoAmpliada:', fotoAmpliada);
-                    // Tenta auto-recuperação automática silenciosa
-                    if (activeModalPerguntaId && (currentAuditoriaId || auditoriaId)) {
-                      setIsRecoveringEvidence(true);
-                      try {
-                        const recovered = await resolveEvidenceUrlAsync({
-                          url: fotoAmpliada,
-                          auditoriaId: currentAuditoriaId || auditoriaId,
-                          perguntaId: activeModalPerguntaId
-                        });
-                        if (recovered && recovered !== fotoAmpliada) {
-                          setFotoAmpliada(recovered);
-                          setIsRecoveringEvidence(false);
-                          return;
-                        }
-                      } catch (recErr) {
-                        console.warn('[QuestionarioRTRS] Falha na auto-recuperação de foto:', recErr);
-                      }
-                      setIsRecoveringEvidence(false);
-                    }
-                    setImageLoadError(true);
-                  }}
-                  className="max-w-full max-h-[75vh] object-contain rounded-xl" 
-                />
-              )}
-            </div>
-
-            <div className="mt-3 flex items-center justify-between w-full px-2 gap-4">
-              <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                Evidência Comprovatória de Conformidade
-              </span>
-              {fotoAmpliada && fotoAmpliada.startsWith('http') && !fotoAmpliada.includes('data:image/svg') && (
-                <a 
-                  href={fotoAmpliada} 
-                  target="_blank" 
-                  rel="noreferrer" 
-                  className="text-xs text-emerald-400 hover:text-white underline font-bold flex items-center gap-1 bg-white/10 px-3 py-1.5 rounded-full border border-white/10 transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Abrir em nova guia</span>
-                </a>
-              )}
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-
-      {/* Modal Viewer de PDF */}
-      {pdfAmpliado && (
-        <div className="fixed inset-0 z-[100] bg-black/70 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-fadeIn" onClick={() => setPdfAmpliado(null)}>
-          <div className="relative w-full max-w-5xl h-[88vh] flex flex-col bg-slate-900 rounded-2xl overflow-hidden border border-slate-700 shadow-2xl" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between px-6 py-3.5 bg-slate-800 border-b border-slate-700 text-white">
-              <div className="flex items-center gap-2">
-                <FileText className="w-5 h-5 text-emerald-400" />
-                <span className="font-bold text-sm">Visualizador de Documento PDF</span>
-              </div>
-              <div className="flex items-center gap-3">
-                <a
-                  href={pdfAmpliado}
-                  download="documento.pdf"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Baixar / Abrir PDF</span>
-                </a>
-                <button type="button" onClick={() => setPdfAmpliado(null)} className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer">
-                  <X className="w-6 h-6" />
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 w-full h-full bg-slate-950">
-              <iframe src={pdfAmpliado} className="w-full h-full border-none" title="Documento PDF" />
-            </div>
-          </div>
-        </div>
-      )}
-    </div>,
-    document.body
+      <EvidencePreviewModal
+        url={fotoAmpliada || pdfAmpliado}
+        onClose={() => {
+          setFotoAmpliada(null);
+          setPdfAmpliado(null);
+          setActiveModalPerguntaId(null);
+        }}
+        onRecoverUrl={
+          activeModalPerguntaId && (currentAuditoriaId || auditoriaId)
+            ? async (failedUrl) =>
+                resolveEvidenceUrlAsync({
+                  url: failedUrl,
+                  auditoriaId: currentAuditoriaId || auditoriaId,
+                  perguntaId: activeModalPerguntaId,
+                })
+            : undefined
+        }
+      />
+    </>
   );
 }

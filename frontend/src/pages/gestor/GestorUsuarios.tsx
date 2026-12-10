@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
-import { Users, Search, Plus, Shield, UserCog, UserCheck, Edit3, Trash2, LayoutGrid, Table } from 'lucide-react';
+import { Users, Search, Plus, Shield, UserCog, UserCheck, Edit3, Trash2, LayoutGrid, Table, KeyRound, Copy, Check, Loader2, MessageCircle } from 'lucide-react';
 import Modal from '../../components/ui/Modal';
 import ConfirmDelete from '../../components/ui/ConfirmDelete';
+import PageHeader from '../../components/ui/PageHeader';
 import { TableRowSkeleton } from '../../components/ui/Skeleton';
 import { supabase, createIsolatedAuthClient } from '../../lib/supabase';
 import { useToast } from '../../context/ToastContext';
@@ -30,6 +31,13 @@ export default function GestorUsuarios() {
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<any>(null);
   const [userToDelete, setUserToDelete] = useState<any>(null);
+  const [resetLinkModal, setResetLinkModal] = useState<{ open: boolean; user: any | null; link: string; copied: boolean }>({
+    open: false,
+    user: null,
+    link: '',
+    copied: false,
+  });
+  const [generatingResetFor, setGeneratingResetFor] = useState<string | null>(null);
 
   // Form State
   const [formData, setFormData] = useState({ nome: '', email: '', telefone: '', whatsapp: '', regiao: '', fazendas_vinculadas: 1, status: 'Ativo' });
@@ -104,6 +112,50 @@ export default function GestorUsuarios() {
   const handleOpenDelete = (user: any) => {
     setUserToDelete(user);
     setIsDeleteOpen(true);
+  };
+
+  const handleGenerateResetLink = async (targetUser: any) => {
+    const targetEmail = targetUser?.email?.trim().toLowerCase();
+    if (!targetEmail) {
+      error('Este usuário não possui e-mail cadastrado.');
+      return;
+    }
+
+    setGeneratingResetFor(targetUser.id);
+    try {
+      const { data, error: fnError } = await supabase.functions.invoke('send-reset-password', {
+        body: {
+          email: targetEmail,
+          redirectTo: `${window.location.origin}/redefinir-senha`,
+        },
+      });
+
+      if (fnError || !data?.action_link) {
+        throw new Error(data?.error || fnError?.message || 'Não foi possível gerar o link de redefinição.');
+      }
+
+      setResetLinkModal({
+        open: true,
+        user: targetUser,
+        link: data.action_link,
+        copied: false,
+      });
+    } catch (err: any) {
+      error(err?.message || 'Falha ao gerar link de redefinição de senha.');
+    } finally {
+      setGeneratingResetFor(null);
+    }
+  };
+
+  const handleCopyResetLink = async () => {
+    if (!resetLinkModal.link) return;
+    try {
+      await navigator.clipboard.writeText(resetLinkModal.link);
+      setResetLinkModal((prev) => ({ ...prev, copied: true }));
+      success('Link de redefinição copiado!');
+    } catch {
+      error('Não foi possível copiar automaticamente. Selecione e copie o link manualmente.');
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -291,26 +343,21 @@ export default function GestorUsuarios() {
 
   return (
     <div className="space-y-6 animate-fade-in-up">
-      {/* Cabeçalho da Seção */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-200/80 pb-6">
-        <div>
-          <div className="inline-flex items-center gap-2 bg-[#1B7547]/10 text-[#1B7547] px-3 py-1 rounded-full text-xs font-extrabold uppercase tracking-wider mb-2">
-            <Users className="w-3.5 h-3.5" />
-            <span>Gestão de Acessos & Perfis</span>
-          </div>
-          <h1 className="text-3xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
-            Controle de Usuários
-          </h1>
-          <p className="text-slate-500 mt-1 text-sm">Gerencie permissões e perfis de Técnicos de Campo e Produtores Rurais.</p>
-        </div>
-        <button 
-          onClick={handleOpenCreate}
-          className="group relative flex items-center gap-2 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white px-5 py-3 rounded-2xl font-extrabold text-xs transition-all duration-300 shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-105 active:scale-95 cursor-pointer shrink-0"
-        >
-          <Plus className="w-4 h-4 transition-transform group-hover:rotate-90 duration-300" />
-          <span>Convidar {activeTab === 'tecnicos' ? 'Técnico' : 'Produtor'}</span>
-        </button>
-      </div>
+      <PageHeader
+        badgeText="Gestão de Acessos & Perfis"
+        badgeIcon={<Users className="w-3.5 h-3.5" />}
+        title="Controle de Usuários"
+        subtitle="Gerencie permissões e perfis de Técnicos de Campo e Produtores Rurais."
+        actions={
+          <button
+            onClick={handleOpenCreate}
+            className="group relative flex items-center gap-2 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white px-5 py-3 rounded-2xl font-extrabold text-xs transition-all duration-300 shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-105 active:scale-95 cursor-pointer shrink-0"
+          >
+            <Plus className="w-4 h-4 transition-transform group-hover:rotate-90 duration-300" />
+            <span>Convidar {activeTab === 'tecnicos' ? 'Técnico' : 'Produtor'}</span>
+          </button>
+        }
+      />
 
       {/* Selector de Abas de Role com Motion */}
       <div className="flex gap-3 bg-slate-100 p-1.5 rounded-2xl border border-slate-200 w-fit">
@@ -351,15 +398,22 @@ export default function GestorUsuarios() {
           />
         </div>
 
-        {/* Seletor de Modo: Cards | Tabela */}
-        <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 self-end sm:self-auto">
+        {/* Seletor de Modo: Auto | Cards | Tabela */}
+        <div className="flex items-center bg-slate-100 p-1 rounded-2xl border border-slate-200/80 self-end sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setViewMode('auto')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+              viewMode === 'auto' ? 'bg-[#1B7547] text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Auto
+          </button>
           <button
             type="button"
             onClick={() => setViewMode('cards')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-              viewMode === 'cards' || (viewMode === 'auto' && typeof window !== 'undefined' && window.innerWidth < 768)
-                ? 'bg-white text-[#1B7547] shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+              viewMode === 'cards' ? 'bg-[#1B7547] text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
             title="Exibir em Cards"
           >
@@ -369,10 +423,8 @@ export default function GestorUsuarios() {
           <button
             type="button"
             onClick={() => setViewMode('table')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-              viewMode === 'table' || (viewMode === 'auto' && typeof window !== 'undefined' && window.innerWidth >= 768)
-                ? 'bg-white text-[#1B7547] shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+              viewMode === 'table' ? 'bg-[#1B7547] text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
             title="Exibir em Tabela"
           >
@@ -382,7 +434,7 @@ export default function GestorUsuarios() {
         </div>
       </div>
 
-      <div className="bg-card rounded-xl shadow-sm border border-border overflow-hidden">
+      <div className="bg-white rounded-3xl shadow-xs border border-slate-200/80 overflow-hidden">
         {currentList.length === 0 ? (
           <div className="px-5 py-12 text-center text-muted-foreground">
             Nenhum usuário encontrado.
@@ -444,6 +496,21 @@ export default function GestorUsuarios() {
                           <span>Editar Usuário</span>
                         </button>
 
+                        {user.status !== 'Inativo' && (
+                          <button
+                            onClick={() => handleGenerateResetLink(user)}
+                            disabled={generatingResetFor === user.id}
+                            className="p-2 text-amber-600 hover:text-amber-700 hover:bg-amber-50 rounded-xl border border-amber-200 transition-all active:scale-90 cursor-pointer disabled:opacity-50"
+                            title="Gerar Link de Redefinição de Senha"
+                          >
+                            {generatingResetFor === user.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <KeyRound className="w-4 h-4" />
+                            )}
+                          </button>
+                        )}
+
                         <button 
                           onClick={() => handleOpenDelete(user)}
                           className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-xl border border-slate-200 transition-all active:scale-90 cursor-pointer"
@@ -460,17 +527,17 @@ export default function GestorUsuarios() {
 
             {/* Modo Tabela (Desktop por padrão, ou quando selecionado) */}
             <div className={viewMode === 'table' ? 'block overflow-x-auto' : viewMode === 'cards' ? 'hidden' : 'hidden md:block overflow-x-auto'}>
-              <table className="w-full min-w-[800px] text-left text-sm">
-                <thead className="bg-muted/50 border-b border-border">
+              <table className="w-full min-w-[800px] text-left text-xs font-medium">
+                <thead className="bg-slate-50 border-b border-slate-100 text-slate-500 font-extrabold text-[10px] uppercase tracking-wider">
                   <tr>
-                    <th className="px-5 py-3 font-semibold text-muted-foreground">Nome</th>
-                    <th className="px-5 py-3 font-semibold text-muted-foreground">Email / Contato</th>
-                    <th className="px-5 py-3 font-semibold text-muted-foreground">Telefone / WhatsApp</th>
-                    <th className="px-5 py-3 font-semibold text-muted-foreground">
+                    <th className="px-5 py-3.5">Nome</th>
+                    <th className="px-5 py-3.5">Email / Contato</th>
+                    <th className="px-5 py-3.5">Telefone / WhatsApp</th>
+                    <th className="px-5 py-3.5">
                       {activeTab === 'tecnicos' ? 'Perfil' : 'Fazendas Vinculadas'}
                     </th>
-                    <th className="px-5 py-3 font-semibold text-muted-foreground">Status</th>
-                    <th className="px-5 py-3 font-semibold text-muted-foreground text-right">Ações</th>
+                    <th className="px-5 py-3.5">Status</th>
+                    <th className="px-5 py-3.5 text-right">Ações</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
@@ -498,6 +565,20 @@ export default function GestorUsuarios() {
                         </td>
                         <td className="px-5 py-3 text-right">
                           <div className="flex items-center justify-end gap-2">
+                            {user.status !== 'Inativo' && (
+                              <button
+                                onClick={() => handleGenerateResetLink(user)}
+                                disabled={generatingResetFor === user.id}
+                                className="p-2 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-xl transition-all duration-300 hover:scale-110 active:scale-90 cursor-pointer disabled:opacity-50"
+                                title="Gerar Link de Redefinição de Senha"
+                              >
+                                {generatingResetFor === user.id ? (
+                                  <Loader2 className="w-4 h-4 animate-spin text-amber-600" />
+                                ) : (
+                                  <KeyRound className="w-4 h-4" />
+                                )}
+                              </button>
+                            )}
                             <button 
                               onClick={() => handleOpenEdit(user)}
                               className="p-2 text-slate-400 hover:text-[#1B7547] hover:bg-[#1B7547]/10 rounded-xl transition-all duration-300 hover:scale-110 active:scale-90 cursor-pointer"
@@ -611,6 +692,75 @@ export default function GestorUsuarios() {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Modal Link de Redefinição de Senha */}
+      <Modal
+        isOpen={resetLinkModal.open}
+        onClose={() => setResetLinkModal({ open: false, user: null, link: '', copied: false })}
+        title="Link de Redefinição de Senha"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-600">
+            Link seguro de uso único gerado para{' '}
+            <span className="font-bold text-slate-900">{resetLinkModal.user?.nome}</span>{' '}
+            (<span className="font-medium text-slate-700">{resetLinkModal.user?.email}</span>).
+          </p>
+
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+            <input
+              type="text"
+              readOnly
+              value={resetLinkModal.link}
+              onClick={(e) => (e.target as HTMLInputElement).select()}
+              className="w-full bg-transparent text-xs font-mono text-slate-700 focus:outline-none select-all"
+            />
+          </div>
+
+          <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+            Este link permite ao próprio usuário definir uma nova senha e expira após o uso.
+          </p>
+
+          <div className="flex flex-col sm:flex-row gap-2 pt-2">
+            <button
+              type="button"
+              onClick={handleCopyResetLink}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-white bg-[#1B7547] hover:bg-[#15613a] transition-colors cursor-pointer"
+            >
+              {resetLinkModal.copied ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span>Link Copiado!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-4 h-4" />
+                  <span>Copiar Link</span>
+                </>
+              )}
+            </button>
+
+            {(() => {
+              const rawPhone = (resetLinkModal.user?.telefone || resetLinkModal.user?.whatsapp || '').replace(/\D/g, '');
+              if (!rawPhone) return null;
+              const fullPhone = rawPhone.startsWith('55') ? rawPhone : `55${rawPhone}`;
+              const waText = encodeURIComponent(
+                `Olá ${resetLinkModal.user?.nome || ''}! Segue o link seguro para redefinir sua senha no Portal MS Sustentável:\n\n${resetLinkModal.link}`
+              );
+              return (
+                <a
+                  href={`https://wa.me/${fullPhone}?text=${waText}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-colors"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  <span>Enviar no WhatsApp</span>
+                </a>
+              );
+            })()}
+          </div>
+        </div>
       </Modal>
 
       {/* Modal Deleção */}

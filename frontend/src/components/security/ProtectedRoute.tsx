@@ -20,30 +20,13 @@ export default function ProtectedRoute({ allowedRoles }: ProtectedRouteProps) {
     );
   }
 
-  // Se não houver usuário no AuthContext
+  // Se não houver usuário autenticado no AuthContext
   if (!user) {
-    // Blindagem de Contingência Offline: se houver sessão de fallback em localStorage, autoriza
-    const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('ms_auth_fallback_session') : null;
-    if (stored) {
-      try {
-        const parsed = JSON.parse(stored);
-        if (parsed?.user) {
-          const userRole = parsed.role || 'tecnico';
-          if (allowedRoles.includes(userRole)) {
-            return <Outlet />;
-          }
-        }
-      } catch (e) {}
-    }
     return <Navigate to="/login" replace />;
   }
 
-  // Se estiver logado mas a role não bater
+  // Se estiver logado mas a role não tiver permissão para a rota
   if (!role || !allowedRoles.includes(role)) {
-    const lastRole = typeof localStorage !== 'undefined' ? localStorage.getItem('ms_last_active_role') : null;
-    if (lastRole && allowedRoles.includes(lastRole)) {
-      return <Outlet />;
-    }
     return <Navigate to="/unauthorized" replace />;
   }
 

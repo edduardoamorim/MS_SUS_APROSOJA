@@ -145,6 +145,21 @@ export async function resolveEvidenceUrlAsync(params: EvidenceResolutionParams):
 
   const canonPergId = normalizePerguntaId(perguntaId);
 
+  // 4.0. Bloqueio de ressurreição: se o usuário solicitou remoção da evidência localmente, retorna null
+  try {
+    const journalEntriesForCheck = await db.sync_journal
+      .where('auditoria_id')
+      .equals(auditoriaId)
+      .toArray();
+
+    const deletedInJournal = journalEntriesForCheck.some(
+      j => normalizePerguntaId(j.pergunta_id) === canonPergId && (j.is_explicit_delete === true || j.evidencia_url === null)
+    );
+    if (deletedInJournal) {
+      return null;
+    }
+  } catch {}
+
   // 4.1. Busca no Dexie (sync_journal) por file_blob local persistido
   try {
     const journalEntries = await db.sync_journal

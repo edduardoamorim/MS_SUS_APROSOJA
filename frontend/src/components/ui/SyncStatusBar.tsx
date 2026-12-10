@@ -50,13 +50,6 @@ export default function SyncStatusBar() {
     }
   }, [syncProgress.phase, isSyncing, isOnline, connectionState]);
 
-  // Auto-limpeza reativa: se o usuário está autenticado, nunca permite fase auth_required presa
-  useEffect(() => {
-    if (user && syncProgress.phase === 'auth_required') {
-      syncEngine.clearAuthError();
-    }
-  }, [user, syncProgress.phase]);
-
   // Auto-dreno resiliente da fila quando conectado à rede com pendências locais
   // Bloqueado se estiver em partial_failure ou error para evitar loop de flapping a cada 1s
   useEffect(() => {
@@ -117,7 +110,7 @@ export default function SyncStatusBar() {
     }
 
     // 2. Fase: Sessão Expirada / Login Necessário
-    if (activeDisplayPhase === 'auth_required' && !user) {
+    if (activeDisplayPhase === 'auth_required' || syncProgress.phase === 'auth_required') {
       const handleLoginOrRevalidate = async () => {
         try {
           if (user) {
@@ -236,6 +229,11 @@ export default function SyncStatusBar() {
       const hasDeadLetter = deadLetterCount > 0;
 
       const handlePurge = async () => {
+        const confirmed = window.confirm(
+          'ATENÇÃO: Isso descartará permanentemente os itens marcados com erro da fila local deste aparelho. Confirme apenas se já tiver certeza de que esses dados não precisam ser enviados. Deseja continuar?'
+        );
+        if (!confirmed) return;
+
         setPurging(true);
         try {
           await db.sync_journal.where('status').equals('failed').delete();

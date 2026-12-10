@@ -1,81 +1,132 @@
-# 01. Visão de Negócio e Perfis
+# 01. Visão de Negócio, Matriz RTRS e Perfis
 
-## O Propósito do MS Sustentável
-O **Programa MS Sustentável** foi projetado para facilitar, estruturar e auditar o processo de certificação **RTRS (Round Table on Responsible Soy)** para propriedades rurais no estado de Mato Grosso do Sul.
-A certificação RTRS é rigorosa e exige um controle de dados impecável, cruzando critérios ambientais, sociais e agrícolas. O objetivo do sistema é abandonar o uso de planilhas e formulários físicos, centralizando a inteligência geográfica e as regras de negócio em um portal unificado e seguro.
+## 1. Propósito do Programa MS Sustentável
 
----
+O **Programa MS Sustentável**, conduzido pela **APROSOJA/MS**, foi desenvolvido para digitalizar, estruturar, auditar e certificar propriedades rurais de Mato Grosso do Sul sob os critérios oficiais da **RTRS (Round Table on Responsible Soy)** e padrões socioambientais correlatos.
 
-## Perfis de Usuário (RBAC)
-
-A plataforma opera sob um sistema rígido de controle de acessos (Role-Based Access Control), onde cada perfil tem visões e permissões estritas:
-
-### 1. Produtor Rural (`produtor`)
-- **Objetivo:** Iniciar e acompanhar o processo de certificação de suas fazendas.
-- **Responsabilidades:**
-  - Pode se **autocadastrar** na plataforma via formulário público (`/cadastro`), informando nome, e-mail, telefone/WhatsApp e senha — ou ser convidado pelo Gestor.
-  - Validar os dados de suas propriedades (incluindo o CAR - Cadastro Ambiental Rural ou SIGEF).
-  - Preencher a *Autoavaliação RTRS* (com upload de evidências fotográficas e documentos via Supabase Storage).
-  - Enviar documentos exigidos (Certidões Negativas, Laudos, Manuais de RH).
-  - Acompanhar e resolver *Pendências* levantadas pelos auditores (com envio de resolução e acompanhamento de status).
-  - Utilizar a **Pré-Auditoria Inteligente** (IA Generativa Gemini) para obter ações corretivas antes da visita do auditor.
-- **Segurança:** O Produtor só pode visualizar e editar dados de propriedades que estejam explicitamente vinculadas ao seu `produtor_id` (ou ao e-mail correspondente no perfil). Pendências são filtradas automaticamente por propriedade.
-
-### 2. Técnico Agrícola / Analista de Campo (`tecnico`)
-- **Objetivo:** Realizar vistorias in-loco e avaliar o cumprimento dos critérios.
-- **Responsabilidades:**
-  - Acessar propriedades e auditorias via dashboard unificado com todas as fazendas e auditorias do programa.
-  - Realizar o preenchimento do checklist oficial da RTRS durante a visita de campo (componente `QuestionarioRTRS`).
-  - Aprovar critérios ou gerar *Pendências* detalhadas (com prazo, descrição e possibilidade de rejeição com motivo).
-  - Revisar resoluções de pendências enviadas pelos produtores (componente `RevisaoAuditoria`).
-  - Visualizar informações detalhadas de auditorias no modal `AuditDetailModal`.
-- **Segurança:** Técnicos possuem visão global de todas as propriedades e auditorias do programa (política RLS diferente do Produtor).
-
-### 3. Gestor Estadual (`gestor`)
-- **Objetivo:** Governança total do programa.
-- **Responsabilidades (7 Módulos no Painel):**
-  1. **Visão Geral (Dashboard):** Indicadores macro com Briefing Executivo gerado por IA (Gemini), contadores de propriedades, auditorias e gargalos.
-  2. **Propriedades:** Cadastro completo de fazendas com prospecção automatizada (`cadastrar_prospeccao_completa`), vínculo de produtores (novos ou existentes), importação de dados via CAR/SIGEF/KML.
-  3. **Auditorias:** Agendamento, vinculação de técnicos, acompanhamento de status e etapas.
-  4. **Documentação & Evidências:** Upload, categorização e gerenciamento de documentos por propriedade, modelos de documentos reutilizáveis.
-  5. **Mapa e Cruzamento:** Visualização geoespacial das fazendas com MapLibre GL, cruzamento com camadas municipais, busca por localização.
-  6. **Usuários:** Convidar e gerenciar Produtores e Técnicos (`invite-user` via Edge Function).
-  7. **Questionário RTRS:** Gerenciamento do catálogo de perguntas/critérios da certificação.
-- **Segurança:** O Gestor tem acesso irrestrito de leitura e escrita a todos os dados da plataforma. Função helper `is_gestor()` valida seu acesso no nível do banco.
+O sistema substitui planilhas dispersas e formulários em papel por uma plataforma única que integra:
+- **Gestão geoespacial** das propriedades rurais (CAR/SICAR, SIGEF/INCRA, KML e geolocalização interativa).
+- **Aplicação em campo (inclusive offline)** da matriz oficial de **115 indicadores RTRS**.
+- **Fluxo formal de governança** em 3 etapas com deliberação executiva do Gestor.
+- **Gestão bidirecional de pendências** entre Produtor, Técnico e Gestor.
+- **Relatório oficial em PDF** com panorama executivo, matriz de prazos e espaço para assinaturas.
 
 ---
 
-## Ponto de Entrada Público (Landing Page e Prospecção)
+## 2. Matriz Oficial RTRS (115 Indicadores)
 
-Antes mesmo do login, a plataforma possui uma **Landing Page pública** (`/`) com:
-- Apresentação institucional do programa com contadores animados (hectares, propriedades).
-- **Modal de Manifestação de Interesse:** Produtores podem preencher um formulário com nome, e-mail, telefone, propriedade e município.
-- Os dados são salvos na tabela `prospectos` e uma notificação é disparada via Edge Function `send-interest-email` para a equipe técnica da APROSOJA-MS.
-- Páginas informativas de **Termos de Uso** e **Política de Privacidade**.
+A plataforma utiliza o catálogo canônico de **115 critérios oficiais RTRS** compilados em [`frontend/src/data/rtrs_questions.json`](../frontend/src/data/rtrs_questions.json) (derivado de `base_doc_RTRS/Certificação RTRS.xlsx`) e sincronizados na tabela `public.perguntas_rtrs`.
 
----
+| Princípio RTRS | Tema Central | Quantidade de Indicadores |
+| :--- | :--- | :---: |
+| **Princípio 1** | Cumprimento da Legislação e Boas Práticas Empresariais | 7 |
+| **Princípio 2** | Condições Trabalhistas e Relações de Trabalho | 34 |
+| **Princípio 3** | Relações Comunitárias e Sociais | 10 |
+| **Princípio 4** | Responsabilidade Ambiental e Biodiversidade | 23 |
+| **Princípio 5** | Boas Práticas Agrícolas e Produção | 41 |
+| **Total Oficial** | **5 Princípios RTRS** | **115** |
 
-## Fluxo da Certificação (3 Etapas Macro)
-
-O sistema opera com **3 Etapas macro**, registradas na coluna `etapa` das tabelas `auditorias` e `propriedades`:
-
-### Etapa 1 — Prospecção
-1. **Captação:** Produtor manifesta interesse via Landing Page ou é identificado pelo Gestor.
-2. **Cadastro e Vínculo:** O Gestor cadastra o Produtor (novo ou existente) e vincula suas Fazendas (via CAR/SIGEF/KML) usando a função transacional `cadastrar_prospeccao_completa`.
-3. **Autocadastro:** Alternativamente, o Produtor pode se registrar diretamente em `/cadastro` com seus dados pessoais e da fazenda.
-
-### Etapa 2 — Auditoria Prévia
-4. **Autoavaliação:** O Produtor acessa o portal, envia a documentação inicial e responde aos requisitos básicos do questionário RTRS.
-5. **Pré-Auditoria IA:** O Produtor pode solicitar ações corretivas automatizadas via IA antes da visita do técnico.
-6. **Agendamento:** O Gestor delega um Técnico e agenda a "Data Alvo" da vistoria.
-
-### Etapa 3 — Auditoria Oficial
-7. **Auditoria em Campo:** O Técnico visita a fazenda, preenche o questionário oficial RTRS, tira fotos (evidências) e aponta pendências se houver.
-8. **Resolução:** O Produtor resolve as pendências no seu painel (com upload de documentos e descrição da resolução).
-9. **Certificação:** Estando 100% conforme (sem pendências ativas — validado por trigger no banco), a fazenda é marcada como "Certificada".
+### Regra Canônica de Cálculo do Score (`frontend/src/lib/rtrsScoreUtils.ts`)
+Para garantir **100% de paridade numérica** entre Produtor, Técnico, Gestor e Relatório PDF, todo cálculo de conformidade passa exclusivamente por `consolidateAuditCriterios()` e `computeScoresByAuditMap()`:
+- Cada indicador pode assumir os estados: **Conforme** (`conforme = true`), **Não Conforme** (`conforme = false`), **Não se Aplica — N/A** (`nao_se_aplica = true`) ou **Não Avaliado**.
+- **Base aplicável**: `aplicáveis = conformes + não conformes` (itens marcados como `N/A` não penalizam nem inflam o denominador).
+- **Score (%)**: `round((conformes / aplicáveis) * 100)`. Se todos os 115 itens forem avaliados como `N/A`, o score é `100%`.
+- **Ponderação / Matriz de Prazos de Adequação**:
+  - **Prazo Imediato (`15 dias`)**: pontos impeditivos / urgentes.
+  - **Curto Prazo (`60 dias`)**: adequações técnicas prioritárias.
+  - **Médio Prazo (`120 dias`)**: melhoria contínua.
 
 ---
 
-## Configurações de Perfil
+## 3. Perfis de Usuário (RBAC) e Jornadas
 
-Todos os perfis (Produtor, Técnico e Gestor) possuem acesso a uma página de **Configurações de Perfil** (`/app/perfil`) para edição de dados pessoais.
+O controle de acesso opera em duas camadas: roteamento protegido no frontend (`ProtectedRoute`) e **guardas RLS `RESTRICTIVE` no banco PostgreSQL** (`get_my_role()` e `is_active_user()`).
+
+### 3.1. Produtor Rural (`produtor`) — Rota `/app/produtor`
+- **Acesso & Onboarding:**
+  - Autocadastro público em `/cadastro` ou convite/cadastro via Gestor/Técnico.
+  - No primeiro acesso, responde ao **Diagnóstico Inicial do Associado** (`OnboardingQuestionarioModal`), salvo em `perfis.onboarding_respostas` e `perfis.onboarding_alertas`, visível posteriormente para Técnicos e Gestores na aba *Ficha & Diagnóstico*.
+- **Aba 1 — Minha Fazenda & Mapa:**
+  - Visualiza suas propriedades no mapa interativo (`MapView`), cadastra novas fazendas via código **CAR/SIGEF/KML** (`PropertyCodeInput`) ou seleção direta por mapa/GPS (`LocationFinderModal`).
+  - Realiza a **Autoavaliação RTRS** (`QuestionarioRTRS` em modo `autoavaliacao`). Assim que uma vistoria técnica oficial é iniciada/atribuída, a edição do questionário pelo produtor é **bloqueada automaticamente**, mantendo o modo acompanhamento via **Central Unificada** (`AuditUnifiedInspectionModal`).
+  - Exporta o **Relatório Oficial RTRS em PDF** (`ExportarPdfButton`).
+- **Aba 2 — Pendências & Adequação (com IA Integrada):**
+  - Filtra pendências por fazenda, status (`Pendente`, `Em Análise`, `Resolvida`), Princípio RTRS e busca textual.
+  - Envia justificativa e comprovante (foto ou PDF) para regularização, mudando o status para `Em Análise`.
+  - Conta com **IA Generativa (Gemini)** em dois níveis: orientação passo a passo por pendência individual (Nível 1) e Plano de Ação Geral da fazenda (Nível 2).
+- **Aba 3 — Documentação Vigente:**
+  - Utiliza o componente unificado `DocumentsExplorer` (com visualização `Princípios`, `Auto`, `Cards` e `Tabela`), podendo arquivar documentos gerais (`CAR`, `LAU`, `EPI`, `Contrato`, `Outros`) e consultar evidências vigentes das auditorias.
+- **Isolamento RLS:** Visualiza e opera **exclusivamente** sobre propriedades, auditorias, respostas, pendências e documentos vinculados ao seu `produtor_id`.
+
+### 3.2. Técnico de Campo / Analista (`tecnico`) — Rota `/app/tecnico`
+- **Aba 1 — Mapa Colaborativo:**
+  - Visualiza todas as fazendas do programa com legenda de cores por técnico responsável, status e filtros rápidos.
+  - Pode cadastrar novas prospecções completas (Produtor novo ou existente + 1 ou mais fazendas + agendamento automático) usando a RPC transacional `cadastrar_prospeccao_completa`.
+- **Aba 2 — Auditorias & Vistorias In Loco (Modo Campo Offline-First):**
+  - Pode acionar **Preparar Modo Campo** (`prepareFieldModeData`), armazenando em cache local (Dexie/IndexedDB) os 115 critérios RTRS, auditorias, respostas e pendências para operar sem internet na fazenda.
+  - Preenche o checklist oficial RTRS na **Central Unificada** (`QuestionarioRTRS` + `AuditWorkspaceShell`), com salvamento instantâneo no journal local, anexo de fotos/PDFs (com compressão/tombstone anti-ressurreição ao excluir) e submissão em lote otimizada para o Gestor (`Aguardando Aprovação`).
+  - Gerencia pendências pelo modal unificado `PendenciasManagerModal` (criar exigência, resolver in loco, aprovar regularização do produtor ou rejeitar com motivo obrigatório — sincronizando automaticamente o critério correspondente no questionário via `pendenciaService.ts`).
+- **Aba 3 — Documentação & Evidências:**
+  - Utiliza o `DocumentsExplorer` exibindo selos em tempo real de sincronização offline (`Sincronizado`, `Pendente no Aparelho`, `Falha no envio` com botão de reenvio imediato).
+
+### 3.3. Gestor Estadual (`gestor`) — Rota `/app/gestor/*`
+Opera dentro do `GestorLayout` (menu lateral fixo) com **7 módulos oficiais**:
+
+| Módulo | Rota | Principais Responsabilidades |
+| :--- | :--- | :--- |
+| **1. Visão Geral** | `/app/gestor` | KPIs executivos, Briefing Executivo gerado por IA (Gemini), alertas de triagem (*Fazendas sem técnico*, *Pendências em análise*, *Vistorias aguardando deliberação*) e acesso rápido à Deliberação. |
+| **2. Propriedades** | `/app/gestor/propriedades` | CRUD de fazendas (CAR/SIGEF/KML), vínculo com produtor, atribuição de técnico, alteração de etapa, triagem por filtros rápidos e gestão de pendências (`PendenciasManagerModal`). |
+| **3. Auditorias & Etapas** | `/app/gestor/auditorias` | Gestão do funil nas 3 etapas (`Prospecção`, `Auditoria Prévia`, `Auditoria Oficial`), agendamento, consulta de Panorama e **Deliberação Executiva RTRS** (`AuditUnifiedInspectionModal`). |
+| **4. Documentação & Evidências** | `/app/gestor/documentos` | Repositório consolidado de todas as fazendas (`DocumentsExplorer`) com upload administrativo, exclusão de documentos gerais e visualização unificada (`EvidencePreviewModal`). |
+| **5. Mapa e Cruzamento** | `/app/gestor/mapa` | Mapa geoespacial estadual (MapLibre GL) com filtros por município, técnico, etapa, status e busca, abrindo o Panorama direto pelo polígono da fazenda. |
+| **6. Usuários** | `/app/gestor/usuarios` | Gestão de Técnicos e Produtores (criação reconciliada via `reconciliar_perfil_produtor`, edição, ativação/inativação e geração segura de link de redefinição de senha via Edge Function `send-reset-password`). |
+| **7. Matriz RTRS** | `/app/gestor/questionario` | Manutenção do catálogo oficial de critérios RTRS por Princípio, ativação/desativação, edição de orientações/Interpretação Nacional Brasil e reordenação via Drag & Drop. |
+
+### 3.4. Páginas Públicas e Perfil Compartilhado
+- **Público (`PublicLayout`):** Landing Page Institucional (`/`), Termos de Uso (`/termos`), Política de Privacidade (`/privacidade`), Login (`/login`), Autocadastro (`/cadastro`), Recuperação de Senha (`/esqueci-a-senha`) e Redefinição de Senha (`/redefinir-senha`).
+- **Perfil (`/app/perfil`):** Disponível para todos os perfis autenticados (`ProfileSettings`), permitindo atualizar nome, telefone/WhatsApp, município/região e senha com validação de complexidade.
+
+---
+
+## 4. Ciclo de Certificação (3 Etapas e Deliberação Executiva)
+
+```mermaid
+flowchart LR
+    A["Captação / Cadastro\n(Landing, /cadastro ou Prospecção)"] --> B["Etapa 1: Prospecção\n(Autoavaliação / 1ª Vistoria)"]
+    B --> C{"Submissão Técnica\n(115/115 Critérios)"}
+    C --> D["Aguardando Aprovação\n(Deliberação do Gestor)"]
+    D -->|"Reprovar / Solicitar Ajustes"| E["Visita de Campo\n(Pendência [AJUSTE GESTOR] criada)"]
+    E --> C
+    D -->|"Aprovar p/ 2ª Etapa"| F["Etapa 2: Auditoria Prévia\n(Adequação & Pendências)"]
+    F --> G{"Nova Submissão\nTécnica"}
+    G --> H["Deliberação do Gestor\n(2ª Etapa)"]
+    H -->|"Aprovar p/ 3ª Etapa"| I["Etapa 3: Auditoria Oficial\n(Verificação Final)"]
+    I --> J{"Submissão Final"}
+    J --> K["Deliberação Final\n(Homologação)"]
+    D -->|"Homologar Certificação Direto"| L["Certificada RTRS"]
+    H -->|"Homologar Certificação Direto"| L
+    K -->|"Emitir Certificado RTRS"| L
+```
+
+### Estados Operacionais de uma Auditoria (`auditorias.status`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Autoavaliacao: "Produtor cria fazenda"
+    Autoavaliacao --> EmAndamento: "Técnico atribuído"
+    [*] --> EmAndamento: "Gestor/Técnico agenda"
+    EmAndamento --> AguardandoAprovacao: "Técnico submete 115/115"
+    VisitaDeCampo --> AguardandoAprovacao: "Técnico reenvia após ajustes"
+    AguardandoAprovacao --> VisitaDeCampo: "Gestor reprova ou avança etapa"
+    AguardandoAprovacao --> Certificada: "Gestor homologa certificação"
+    Certificada --> [*]
+```
+
+---
+
+## 5. Padronização da Interface Única entre Perfis
+
+Para evitar divergências visuais e de regra de negócio, as três telas centrais da plataforma utilizam **componentes únicos compartilhados**:
+1. **Central da Fazenda / Auditoria RTRS**: `AuditWorkspaceShell` (cabeçalho `#1B7547`, 1 botão `Exportar PDF` e 3 abas padronizadas: *Panorama & Score*, *Critérios RTRS* e *Ficha & Diagnóstico*) compartilhado entre `QuestionarioRTRS` (edição) e `AuditUnifiedInspectionModal` (inspeção e deliberação).
+2. **Repositório de Documentos**: `DocumentsExplorer` compartilhado entre Gestor, Técnico e Produtor com modos `Auto`, `Cards`, `Tabela` e `Princípios`.
+3. **Gestão de Pendências & Mídia**: `PendenciasManagerModal` (com `PendenciaStatusBadge`) e `EvidencePreviewModal` (imagens com auto-recuperação offline + visualizador embutido de PDF).

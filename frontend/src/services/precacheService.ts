@@ -1,4 +1,5 @@
 import { RTRS_CRITERIO_TO_UUID, normalizePerguntaId } from '../constants/rtrsMapping';
+import { getCanonicalRtrsQuestion } from '../lib/rtrsScoreUtils';
 import { supabase } from '../lib/supabase';
 import { resolveFarmEtapa } from '../lib/etapaUtils';
 import {
@@ -150,9 +151,45 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
       .order('updated_at', { ascending: false });
 
     if (!audErr && auditsData && auditsData.length > 0) {
+      const [pendingMutationsList, pendingJournalList] = await Promise.all([
+        db.outbox_mutations.toArray(),
+        db.sync_journal.toArray()
+      ]);
+
+      const pendingAuditIds = new Set<string>();
+      const pendingPropIds = new Set<string>();
+      const pendingKeys = new Set<string>();
+
+      for (const j of pendingJournalList) {
+        if (j.auditoria_id) {
+          pendingAuditIds.add(j.auditoria_id);
+          if (j.pergunta_id) {
+            pendingKeys.add(`${j.auditoria_id}_${normalizePerguntaId(j.pergunta_id)}`);
+          }
+        }
+      }
+
+      for (const m of pendingMutationsList) {
+        if (m.table === 'auditorias' && m.payload?.id) {
+          pendingAuditIds.add(m.payload.id);
+        } else if (m.table === 'propriedades' && m.payload?.id) {
+          pendingPropIds.add(m.payload.id);
+        } else if (m.table === 'respostas_auditoria' && m.payload?.auditoria_id && m.payload?.pergunta_id) {
+          pendingAuditIds.add(m.payload.auditoria_id);
+          pendingKeys.add(`${m.payload.auditoria_id}_${normalizePerguntaId(m.payload.pergunta_id)}`);
+        }
+      }
+
+      const existingCachedAuditorias = await db.cached_auditorias.toArray();
+      const existingCachedMap = new Map(existingCachedAuditorias.map(a => [a.id, a]));
+
       const mapped: CachedAuditoria[] = auditsData.map((a: any) => {
         const propFound = Array.isArray(a.propriedades) ? a.propriedades[0] : a.propriedades;
         const propId = a.propriedade_id || propFound?.id;
+        const existingLocal = existingCachedMap.get(a.id);
+        if (existingLocal && (pendingAuditIds.has(a.id) || (propId && pendingPropIds.has(propId)))) {
+          return existingLocal;
+        }
         const resolvedEtapa = resolveFarmEtapa(propId, propFound?.etapa, a.etapa);
         return {
           id: a.id,
@@ -178,9 +215,6 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
           .limit(1000);
 
         if (latestResps && latestResps.length > 0) {
-          const pendingJournal = await db.sync_journal.toArray();
-          const pendingKeys = new Set(pendingJournal.map(j => `${j.auditoria_id}_${normalizePerguntaId(j.pergunta_id)}`));
-
           const toUpdate: CachedResposta[] = [];
           for (const lr of latestResps) {
             const canonId = normalizePerguntaId(lr.pergunta_id);
@@ -404,6 +438,7 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
             nao_se_aplica: !!r.nao_se_aplica,
             observacoes: r.observacoes || '',
             evidencia_url: finalEvUrl,
+            numero_criterio: getCanonicalRtrsQuestion(canonPergId)?.numero_criterio,
             updated_at: r.updated_at,
             evidencia_uploaded_at: localItem?.evidencia_uploaded_at || null,
             data_envio: localItem?.data_envio || null

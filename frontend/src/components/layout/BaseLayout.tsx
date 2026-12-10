@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Outlet, useNavigate, useLocation, Link } from 'react-router-dom';
 import { 
   Menu, 
@@ -27,6 +27,42 @@ export default function BaseLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [profileName, setProfileName] = useState<string>('');
+
+  useEffect(() => {
+    if (!user?.id) {
+      setProfileName('');
+      return;
+    }
+    const metaName =
+      (user.user_metadata?.full_name as string) ||
+      (user.user_metadata?.nome as string) ||
+      '';
+    if (metaName) setProfileName(metaName);
+
+    supabase
+      .from('perfis')
+      .select('nome')
+      .eq('id', user.id)
+      .maybeSingle()
+      .then(({ data }: any) => {
+        if (data?.nome) setProfileName(data.nome);
+      });
+  }, [user?.id]);
+
+  const displayName =
+    profileName ||
+    (user?.user_metadata?.full_name as string) ||
+    (user?.email ? user.email.split('@')[0] : content.usuario_anonimo);
+
+  const roleBadgeLabel =
+    role === 'gestor'
+      ? 'Gestor'
+      : role === 'tecnico'
+      ? 'Técnico'
+      : role === 'produtor'
+      ? 'Produtor'
+      : role || content.usuario_anonimo;
 
   const handleLogout = async () => {
     await logout();
@@ -43,6 +79,7 @@ export default function BaseLayout() {
     '/app/gestor/propriedades',
     '/app/gestor/usuarios',
     '/app/gestor/auditorias',
+    '/app/gestor/documentos',
     '/app/gestor/questionario',
     '/app/gestor/mapa'
   ];
@@ -101,10 +138,15 @@ export default function BaseLayout() {
               <div className="flex items-center gap-3 ml-2">
                 {/* Badges de Identificação */}
                 <div className="hidden md:flex flex-col items-end mr-2">
-                  <span className="text-sm font-medium text-foreground">{user.email}</span>
-                  <span className="text-[10px] bg-accent/10 text-accent px-2 py-0.5 rounded-full uppercase tracking-wider font-semibold border border-accent/20">
-                    {role || content.usuario_anonimo}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs sm:text-sm font-extrabold text-slate-900">
+                      {displayName}
+                    </span>
+                    <span className="text-[10px] bg-[#1B7547]/10 text-[#1B7547] px-2 py-0.5 rounded-full uppercase tracking-wider font-extrabold border border-[#1B7547]/20">
+                      {roleBadgeLabel}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500 font-medium">{user.email}</span>
                 </div>
                 
                 <div className="md:hidden flex items-center justify-center bg-muted w-8 h-8 rounded-full border border-border">
@@ -175,9 +217,10 @@ export default function BaseLayout() {
                       <UserIcon className="w-5 h-5" />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <p className="text-xs font-bold text-foreground truncate">{user.email}</p>
-                      <span className="inline-block mt-0.5 text-[10px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full uppercase tracking-wider font-extrabold border border-emerald-300">
-                        {role || content.usuario_anonimo}
+                      <p className="text-xs font-extrabold text-slate-900 truncate">{displayName}</p>
+                      <p className="text-[11px] text-slate-500 truncate">{user.email}</p>
+                      <span className="inline-block mt-1 text-[10px] bg-[#1B7547]/10 text-[#1B7547] px-2 py-0.5 rounded-full uppercase tracking-wider font-extrabold border border-[#1B7547]/20">
+                        {roleBadgeLabel}
                       </span>
                     </div>
                   </div>

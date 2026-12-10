@@ -1,78 +1,184 @@
-# 02. Arquitetura e Tecnologias
+# 02. Arquitetura Frontend, Motor Offline/PWA e Inventário de Arquivos
 
-O **MS Sustentável** foi construído sob uma arquitetura serverless moderna, separando o frontend (SPA) do backend as a service (BaaS), garantindo escalabilidade, segurança e desenvolvimento ágil.
+## 1. Visão Geral da Arquitetura
 
-## 1. Frontend (Interface Web)
+O **MS Sustentável** adota uma arquitetura **Serverless SPA + PWA Offline-First**, desacoplando a interface web (hospedada na **Vercel**) da camada de dados, autenticação, armazenamento e funções serverless (hospedadas no **Supabase Cloud**).
 
-O frontend é um *Single Page Application (SPA)* construído com as ferramentas mais modernas do ecossistema JavaScript:
+```mermaid
+flowchart TD
+    subgraph Client ["Navegador / Celular (PWA + Offline-First)"]
+        UI["React 19 + TypeScript 6 + Tailwind CSS 4"]
+        SW["Workbox Service Worker (vite-plugin-pwa)"]
+        DEXIE["Dexie 4 / IndexedDB (MSSustentavelLocalDB - 9 stores)"]
+        SYNC["syncEngine.ts (2PC / Journal Atômico)"]
+        PDF["Engine PDF (jsPDF + jspdf-autotable)"]
+        UI <--> DEXIE
+        DEXIE <--> SYNC
+        UI --> PDF
+        UI <--> SW
+    end
 
-- **React 19:** Biblioteca base para construção das interfaces de usuário. Componentizado e altamente reativo.
-- **TypeScript 6:** Superset de tipagem forte para JavaScript. Previne erros de tipagem em tempo de compilação e garante que o contrato de dados com o banco de dados seja estrito e seguro.
-- **Vite 8:** Build tool de altíssima performance. Utilizado para o ambiente de desenvolvimento local (Hot Module Replacement instantâneo) e empacotamento otimizado (bundling via Rollup) para produção.
-- **Tailwind CSS 4:** Framework CSS utilitário. Permite a construção de interfaces complexas, responsivas e visualmente ricas (Premium UI, Glassmorphism, Dark Modes) diretamente no JSX, sem necessidade de arquivos CSS separados (exceto o `index.css` raiz).
-- **React Router DOM 7:** Gerenciamento de rotas com layouts aninhados, rota protegida (`ProtectedRoute`) e sistema de redirecionamento por perfil.
-- **Lucide React:** Biblioteca de ícones vetoriais modernos e leves, padronizando a iconografia do sistema.
-- **MapLibre GL & React Map GL:** Engine open-source de renderização vetorial de mapas. Essencial para renderizar os polígonos das fazendas sobre camadas de satélite e mapas de ruas. Inclui o componente `LocationFinderModal` para busca interativa de localização.
-- **JSZip:** Biblioteca auxiliar no frontend para descompactar arquivos GIS (como Shapefiles), permitindo que o navegador processe localmente dados complexos extraídos do SIGEF.
-- **Shapefile (v0.6.6):** Parser de arquivos Shapefile (SHP) diretamente no browser, complementando o fluxo de importação geoespacial CAR/SIGEF.
-- **@hello-pangea/dnd:** Biblioteca de drag-and-drop para interfaces interativas de reordenação (ex: perguntas do questionário RTRS).
-- **@google/generative-ai:** SDK oficial da Google para integração com a IA Generativa (Gemini) diretamente no frontend.
+    subgraph Edge ["Hospedagem Frontend"]
+        VERCEL["Vercel CDN (SPA Rewrite via vercel.json)"]
+    end
 
-### Arquitetura de Rotas e Layouts
+    subgraph Cloud ["Supabase Cloud (Backend as a Service)"]
+        AUTH["Supabase Auth (JWT + Recovery)"]
+        REST["PostgREST API + Realtime"]
+        PG["PostgreSQL + PostGIS 3.3.7 (RLS Guardas Restrictive)"]
+        STG["Supabase Storage (evidencias / documentos-e-midias)"]
+        FN["Edge Functions Deno (send-reset-password)"]
+        REST <--> PG
+        FN <--> AUTH
+        FN <--> PG
+    end
 
-A aplicação utiliza uma hierarquia de layouts para organizar a experiência do usuário:
+    subgraph Ext ["Serviços Externos"]
+        GEMINI["Google Gemini API (Briefing & Plano IA)"]
+        CARTO["Carto Basemaps (Tiles MapLibre GL)"]
+    end
 
-- **`PublicLayout`:** Envolve as rotas públicas (Landing Page, Login, Cadastro, Termos, Privacidade, Recuperação de Senha).
-- **`BaseLayout`:** Envolve todas as rotas privadas da intranet (`/app/*`).
-- **`GestorLayout`:** Sub-layout exclusivo do Gestor com sidebar de navegação premium contendo os 7 módulos.
-- **`ProtectedRoute`:** Componente HOC que valida se o usuário está autenticado e possui a `role` permitida (RBAC no frontend).
-
-### Sistema de Notificações (ToastContext)
-
-A plataforma utiliza um sistema global de notificações (`ToastContext`) que provê toasts categorizados (success, error, warning, info) com animações e auto-dismiss.
-
-### Diagnóstico de Desenvolvimento (DevDiagnosticScreen)
-
-No `main.tsx`, caso as variáveis de ambiente do Supabase não estejam configuradas, uma tela de diagnóstico amigável é exibida orientando o desenvolvedor sobre como configurar o `frontend/.env.local`.
-
----
-
-## 2. Backend & Infraestrutura (Supabase)
-
-Toda a camada de banco de dados, armazenamento, funções serverless e autenticação é provida pelo **Supabase**, rodando sobre uma infraestrutura sólida de PostgreSQL.
-
-- **Supabase Auth:** Sistema nativo de gerenciamento de identidades e login (via senhas, links ou OAuth). O Frontend nunca manipula senhas diretamente, trabalhando exclusivamente com os tokens JWT seguros (Sessão). Suporta autocadastro de produtores e login resiliente com fallback para perfis do banco.
-- **PostgreSQL:** O coração da aplicação. Toda a modelagem relacional (propriedades, auditorias, questionários, usuários, prospectos, produção de créditos, grupos, documentos, termos) reside aqui. Atualmente com **44 migrations** aplicadas.
-- **Supabase Storage:** Serviço de "Buckets" (pastas em nuvem seguras). Utilizado para hospedar:
-  - Arquivos PDF (Certidões, laudos, documentos de propriedade).
-  - Fotos de evidências capturadas em campo pelo Técnico.
-  - Documentos de resolução de pendências enviados pelo Produtor.
-  - Imagens de avatar de usuários.
-- **Supabase Edge Functions (Deno):** Funções serverless que rodam no backend para tarefas sensíveis. O sistema possui **4 Edge Functions** ativas:
-  1. **`invite-user`:** Dispara convites oficiais para novos usuários via Supabase Auth, garantindo logs de auditoria.
-  2. **`send-interest-email`:** Recebe dados da Landing Page (prospectos) e notifica a equipe técnica da APROSOJA-MS.
-  3. **`send-reset-password`:** Gerencia o fluxo seguro de recuperação de senha.
-  4. **`upload-to-gdrive`:** Integra uploads com o Google Drive para backup externo de documentos.
+    Client -->|"HTTPS Assets"| VERCEL
+    SYNC <-->|"HTTPS + JWT"| REST
+    SYNC <-->|"Upload/Delete Blobs"| STG
+    UI <-->|"Login / Reset"| AUTH
+    UI -->|"Ações Admin"| FN
+    UI -->|"Prompt IA"| GEMINI
+    UI -->|"Map Tiles"| CARTO
+```
 
 ---
 
-## 3. Inteligência Artificial e Resumos Executivos
+## 2. Stack Tecnológico Exato (`frontend/package.json`)
 
-O MS Sustentável inova ao integrar IA generativa para auxiliar **Gestores e Produtores** na tomada de decisão rápida.
-
-- **Google Generative AI (Gemini 2.5 Flash):** O modelo da Google está conectado ao sistema via SDK `@google/generative-ai` e provê **dois serviços distintos**:
-
-  1. **Briefing Executivo (Gestor):** Analisa instantaneamente os dados macro da plataforma (propriedades, status de vistorias, pendências) e gera um resumo textual formatado em linguagem natural, apontando gargalos estruturais e recomendações. Disponível no `DashboardGestor`.
-
-  2. **Pré-Auditoria Inteligente (Produtor):** Recebe a lista de problemas/pendências do produtor e gera um plano de ações corretivas prático, acionável e formatado em Markdown. Permite que o produtor se prepare proativamente antes da visita do auditor. Disponível no `DashboardProdutor`.
-
-- *Nota de Segurança:* Para o ambiente de produção, a chamada da API do Gemini (`VITE_GEMINI_API_KEY`) deverá ser transferida para uma Supabase Edge Function para garantir que a chave não fique exposta no navegador do cliente.
+| Categoria | Pacote | Versão | Função na Plataforma |
+| :--- | :--- | :---: | :--- |
+| **Core UI** | `react` / `react-dom` | `19.2.6` | Biblioteca de interface reativa |
+| **Linguagem** | `typescript` | `~6.0.2` | Tipagem estrita em tempo de compilação (`tsc -p tsconfig.app.json --noEmit`) |
+| **Bundler** | `vite` | `8.0.12` | Dev server HMR (porta `5173`) e build otimizado de produção |
+| **Estilização** | `tailwindcss` / `@tailwindcss/vite` | `4.3.1` | Design System institucional (`#1B7547` verde Aprosoja, `#C59B27` dourado) |
+| **Roteamento** | `react-router-dom` | `7.18.0` | Rotas aninhadas, SPA navigation e `ProtectedRoute` |
+| **PWA & Cache** | `vite-plugin-pwa` / `workbox-window` | `1.3.0` / `7.4.1` | Manifesto instalável, Service Worker auto-update e precache de assets |
+| **Banco Local** | `dexie` | `4.4.6` | IndexedDB estruturado para operação offline em campo |
+| **Backend SDK** | `@supabase/supabase-js` | `2.108.2` | Auth, PostgREST, Storage, Realtime e invocação de Edge Functions |
+| **Mapas & GIS** | `maplibre-gl` / `react-map-gl` | `5.24.0` / `8.1.1` | Renderização vetorial de polígonos CAR/SIGEF/KML |
+| **Parsers GIS** | `jszip` / `shapefile` | `3.10.1` / `0.6.6` | Leitura de arquivos SHP/KMZ/KML no navegador |
+| **Relatórios PDF** | `jspdf` / `jspdf-autotable` | `4.2.1` / `5.0.9` | Geração do Relatório Oficial RTRS com matriz de prazos e evidências |
+| **Interação & Ícones** | `@hello-pangea/dnd` / `lucide-react` | `18.0.1` / `1.21.0` | Drag-and-drop na matriz RTRS e iconografia vetorial |
+| **IA Generativa** | `@google/generative-ai` | `0.24.1` | Briefing Executivo (Gestor) e Plano de Adequação RTRS (Produtor) |
 
 ---
 
-## 4. Deploy e Hospedagem
+## 3. Arquitetura de Rotas e Layouts (`frontend/src/App.tsx`)
 
-O sistema está preparado para deploy em dois ambientes:
+A árvore de providers envolve toda a aplicação na ordem: `ToastProvider` → `AuthProvider` → `SyncProvider` → `BrowserRouter` → `PasswordRecoveryRedirector`.
 
-- **Vercel:** Configurado via `vercel.json` com rewrite SPA (`/(.*) → /index.html`) para suportar o roteamento client-side do React Router.
-- **GitHub Pages:** Script `gh-pages` configurado no `package.json` para deploy estático alternativo.
+| Grupo | Layout / Guarda | Rotas | Descrição |
+| :--- | :--- | :--- | :--- |
+| **Públicas** | `PublicLayout` | `/`, `/termos`, `/privacidade`, `/login`, `/cadastro`, `/esqueci-a-senha`, `/redefinir-senha`, `/unauthorized` | Páginas institucionais e autenticação |
+| **Compartilhada** | `BaseLayout` + `ProtectedRoute` (`produtor`, `tecnico`, `gestor`) | `/app/perfil` | Configurações de conta, dados pessoais e alteração de senha |
+| **Produtor** | `BaseLayout` + `ProtectedRoute` (`produtor`) | `/app/produtor` (`?tab=mapa \| pendencias \| documentacao`) | Portal do Produtor Rural |
+| **Técnico** | `BaseLayout` + `ProtectedRoute` (`tecnico`) | `/app/tecnico` (`?tab=mapa \| auditorias \| documentacao`) | Portal do Técnico de Campo (Offline-First) |
+| **Gestor** | `BaseLayout` + `ProtectedRoute` (`gestor`) + `GestorLayout` | `/app/gestor`, `/app/gestor/propriedades`, `/app/gestor/auditorias`, `/app/gestor/documentos`, `/app/gestor/mapa`, `/app/gestor/usuarios`, `/app/gestor/questionario` | Painel Administrativo completo (7 módulos) |
+| **Compatibilidade** | `<Navigate replace />` | `/produtor/*`, `/tecnico/*`, `/gestor/*`, `/perfil`, `*` | Redirecionamentos automáticos para as rotas atuais |
+
+> **`PasswordRecoveryRedirector`**: Escuta parâmetros `type=recovery` / `error_code=otp_expired` na URL e o evento `PASSWORD_RECOVERY` do Supabase Auth, garantindo que qualquer link de recuperação enviado por e-mail aterrisse corretamente em `/redefinir-senha`.
+
+---
+
+## 4. Motor Offline-First, PWA e Sincronização Atômica (2PC)
+
+Projetado para técnicos que realizam vistorias em fazendas sem sinal de celular.
+
+### 4.1. Divisão de Responsabilidades (Service Worker vs. Dexie)
+Conforme configurado em [`frontend/vite.config.ts`](../frontend/vite.config.ts):
+- **Workbox Service Worker (`dist/sw.js`)**: faz cache apenas de assets estáticos (`js`, `css`, `html`, ícones, fontes Google), tiles Carto (`carto-tiles-cache`, 14 dias) e do catálogo estático `perguntas_rtrs` (`NetworkFirst`). **Nunca** cacheia tabelas operacionais dinâmicas no SW (evitando dados obsoletos).
+- **Dexie / IndexedDB (`MSSustentavelLocalDB` v4)**: controla integralmente as 9 tabelas locais (`outbox_mutations`, `outbox_files`, `sync_journal`, `cached_perguntas`, `cached_auditorias`, `cached_respostas`, `cached_pendencias`, `read_cache`, `app_metadata`).
+
+### 4.2. Fluxo de Gravação, Exclusão de Evidências e Sincronização (`syncEngine.ts`)
+
+```mermaid
+sequenceDiagram
+    participant T as Técnico (QuestionarioRTRS)
+    participant DB as Dexie (IndexedDB)
+    participant SE as syncEngine (2PC)
+    participant ST as Supabase Storage
+    participant PG as Supabase PostgreSQL
+
+    T->>DB: Salva resposta ou anexo (recordAuditChange / bulkRecordAuditChanges)
+    DB-->>T: UI atualizada em 0ms + notifyOutboxChange (debounce 80ms)
+    alt Online ou ao recuperar conexão
+        SE->>DB: Lê itens pendentes de sync_journal + outbox_files + outbox_mutations
+        opt Possui arquivo blob pendente
+            SE->>ST: Upload (evidencias -> fallback documentos-e-midias)
+            ST-->>SE: publicUrl
+        end
+        SE->>DB: Verifica se não houve exclusão concorrente (tombstone / is_explicit_delete)
+        SE->>PG: Upsert em respostas_auditoria / pendencias / auditorias
+        PG-->>SE: Sucesso
+        SE->>DB: Remove item do journal e atualiza cached_respostas
+        SE-->>T: Dispara evento ms:sync-complete
+    end
+```
+
+### 4.3. Proteções Críticas Implementadas
+- **Anti-Ressurreição de Evidências Excluídas**: `removeEvidenceLocally()` remove blobs tanto por caminho com `/` quanto com `_`, grava `is_explicit_delete = true` no `sync_journal`, marca tombstone em memória no `QuestionarioRTRS` e o `syncEngine` verifica exclusão concorrente antes de fazer upsert no PostgreSQL.
+- **Submissão em Lote Otimizada**: ao concluir os 115 critérios, `QuestionarioRTRS.handleSubmit()` executa `bulkRecordAuditChanges` + `Promise.all` de lotes no Supabase (`respostas_auditoria` e `pendencias`), evitando tempestades de eventos (`ms:outbox-changed` com debounce de `80ms`).
+- **Auto-Recuperação de Imagens**: `evidenceService.ts` (`resolveEvidenceUrlAsync`) tenta recuperar URLs expiradas ou locais buscando no `sync_journal`, `outbox_files` e `cached_respostas` sem ressuscitar evidências deletadas.
+
+---
+
+## 5. Engine de Relatório Oficial RTRS em PDF
+
+Localizada em `frontend/src/lib/pdf/`, gera relatórios executivos diretamente no cliente (funciona online e com cache offline):
+- [`auditReportData.ts`](../frontend/src/lib/pdf/auditReportData.ts): consolida dados da propriedade, produtor, técnico, pendências e os 115 critérios via `consolidateAuditCriterios()` (garantindo score idêntico ao da tela).
+- [`auditPdfRenderer.ts`](../frontend/src/lib/pdf/auditPdfRenderer.ts): renderiza capa/cabeçalho institucional APROSOJA-MS, KPIs de conformidade, matriz de prazos (15d / 60d / 120d), breakdown pelos 5 Princípios, tabela de não conformidades, evidências fotográficas e bloco formal de assinaturas.
+- [`imageLoader.ts`](../frontend/src/lib/pdf/imageLoader.ts): converte imagens remotas/locais para DataURL compatível com `jsPDF`.
+- [`pdfDelivery.ts`](../frontend/src/lib/pdf/pdfDelivery.ts): gerencia download seguro em desktop e mobile (Safari/iOS e Android).
+
+---
+
+## 6. Inventário Completo da Estrutura de Pastas e Arquivos (`frontend/src/`)
+
+### 6.1. Páginas (`frontend/src/pages/`)
+| Diretório / Arquivo | Papel |
+| :--- | :--- |
+| `pages/public/LandingPage.tsx` | Página inicial pública institucional com formulário de interesse |
+| `pages/public/TermosUso.tsx` | Termos de Uso da plataforma |
+| `pages/public/PoliticaPrivacidade.tsx` | Política de Privacidade (LGPD) |
+| `pages/Login.tsx` | Login institucional (`#1B7547`, pré-preenchimento `?email=`, validação de conta ativa) |
+| `pages/auth/Register.tsx` | Autocadastro de Produtor Rural com dados opcionais da fazenda |
+| `pages/auth/ForgotPassword.tsx` | Solicitação de recuperação de senha com verificação via `check_recovery_eligibility` |
+| `pages/auth/ResetPassword.tsx` | Redefinição segura de senha após clique no link de e-mail |
+| `pages/Unauthorized.tsx` | Tela de acesso negado por perfil |
+| `pages/profile/ProfileSettings.tsx` | Edição de dados pessoais e troca de senha (todos os perfis) |
+| `pages/produtor/DashboardProdutor.tsx` | Portal do Produtor (Mapa/Fazendas, Pendências + IA, Documentação) |
+| `pages/tecnico/DashboardTecnico.tsx` | Portal do Técnico (Mapa Colaborativo, Auditorias Offline-First, Documentação) |
+| `pages/gestor/DashboardGestor.tsx` | Visão Geral do Gestor (KPIs, Briefing IA, Triagem e Deliberações) |
+| `pages/gestor/GestorPropriedades.tsx` | Gestão Fundiária (CRUD fazendas, vínculo produtor/técnico, etapa e pendências) |
+| `pages/gestor/GestorAuditorias.tsx` | Funil de Auditorias nas 3 etapas e Deliberação Executiva |
+| `pages/gestor/GestorDocumentos.tsx` | Central de Documentação do Gestor (wrapper sobre `DocumentsExplorer`) |
+| `pages/gestor/GestorMapa.tsx` | Mapa Estadual e cruzamento geoespacial |
+| `pages/gestor/GestorUsuarios.tsx` | Controle de Técnicos e Produtores + link de redefinição de senha |
+| `pages/gestor/GestorQuestionarios.tsx` | Editor da Matriz RTRS (115 critérios) com Drag & Drop |
+
+### 6.2. Componentes Compartilhados (`frontend/src/components/`)
+| Pasta | Arquivos Principais | Responsabilidade |
+| :--- | :--- | :--- |
+| `components/auditoria/` | `AuditWorkspaceShell.tsx`, `AuditUnifiedInspectionModal.tsx`, `AuditReadOnlyCriteriosList.tsx`, `AuditFichaSummaryView.tsx`, `QuestionarioRTRS.tsx`, `PanoramaScoreRTRS.tsx`, `RevisaoAuditoria.tsx`, `AuditDetailModal.tsx`, `OnboardingQuestionarioModal.tsx`, `ProducerOnboardingSummary.tsx` | Central única de vistoria, panorama, ficha cadastral, diagnóstico do associado e deliberação executiva |
+| `components/documentos/` | `DocumentsExplorer.tsx` | Repositório unificado de documentos (`Auto`, `Cards`, `Tabela`, `Princípios`) com upload, exclusão e status offline |
+| `components/pendencias/` | `PendenciasManagerModal.tsx` | Gestão unificada de pendências (Gestor e Técnico) + `PendenciaStatusBadge` compartilhado com Produtor |
+| `components/layout/` | `PublicLayout.tsx`, `BaseLayout.tsx`, `GestorLayout.tsx` | Estruturas de navegação pública, intranet (com nome/perfil do usuário) e menu lateral do Gestor |
+| `components/map/` | `MapView.tsx`, `LocationFinderModal.tsx` | Renderização MapLibre GL e seletor interativo de coordenadas/município |
+| `components/form/` | `PropertyCodeInput.tsx`, `ProducerInput.tsx`, `CityInput.tsx` | Inputs especializados para CAR/SIGEF/KML, busca de produtor e municípios de MS |
+| `components/security/` | `ProtectedRoute.tsx` | Guarda de rota por autenticação e `allowedRoles` |
+| `components/ui/` | `EvidencePreviewModal.tsx`, `PageHeader.tsx`, `Modal.tsx`, `ModalErrorBoundary.tsx`, `ConfirmAction.tsx`, `ConfirmDelete.tsx`, `ExportarPdfButton.tsx`, `AIInsightsPanel.tsx`, `SyncStatusBar.tsx`, `NetworkStatusIndicator.tsx`, `OfflineBanner.tsx`, `Skeleton.tsx` | Design System base, visualizador único de foto/PDF, cabeçalho institucional e indicadores de rede/sync |
+
+### 6.3. Contextos, Serviços, Utilitários e Dados
+| Pasta | Arquivos | Papel |
+| :--- | :--- | :--- |
+| `context/` | `AuthContext.tsx`, `SyncContext.tsx`, `NetworkContext.tsx`, `ToastContext.tsx` | Sessão Auth/role, estado da fila offline, conectividade e toasts globais |
+| `services/` | `syncEngine.ts`, `precacheService.ts`, `aiService.ts` | Motor de sincronização 2PC, pré-cache do modo campo e integração Gemini IA |
+| `lib/` | `supabase.ts`, `offlineDb.ts`, `rtrsScoreUtils.ts`, `evidenceService.ts`, `pendenciaService.ts`, `etapaUtils.ts`, `geoUtils.ts`, `dateUtils.ts`, `pdf/*` | Cliente Supabase, schema Dexie v4, cálculo canônico RTRS, mídia, etapas, municípios e PDF |
+| `constants/` & `data/` & `config/` | `rtrsMapping.ts`, `rtrs_questions.json`, `default_auditorias.json`, `site_content.json` | Normalização de UUIDs RTRS, catálogo oficial dos 115 critérios e textos institucionais |
+| `hooks/` & `types/` | `useNetworkStatus.ts`, `database.ts` | Hook de rede e tipagens TypeScript do banco |

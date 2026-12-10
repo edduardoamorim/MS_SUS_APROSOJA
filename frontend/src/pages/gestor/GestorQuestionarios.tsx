@@ -3,6 +3,7 @@ import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd';
 import { ClipboardList, Plus, Search, Edit3, Trash2, GripVertical, CheckCircle, XCircle, ChevronDown, Sparkles } from 'lucide-react';
 import Modal from '../../components/ui/Modal';
 import ConfirmDelete from '../../components/ui/ConfirmDelete';
+import PageHeader from '../../components/ui/PageHeader';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../context/ToastContext';
 
@@ -360,35 +361,30 @@ export default function GestorQuestionarios() {
 
   return (
     <div className="space-y-6 animate-fade-in-up pb-12">
-      {/* Header da Página com Motion */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-3xl border border-slate-200/80 shadow-xs">
-        <div>
-          <div className="inline-flex items-center gap-2 bg-[#1B7547]/10 text-[#1B7547] px-3 py-1 rounded-full text-xs font-extrabold uppercase tracking-wider mb-2">
-            <ClipboardList className="w-3.5 h-3.5" />
-            <span>Matriz RTRS Oficial</span>
-          </div>
-          <h1 className="text-3xl font-extrabold text-slate-900 tracking-tight">Matriz RTRS de Auditoria</h1>
-          <p className="text-slate-500 text-sm mt-1 font-medium">
-            Gerencie os 5 Princípios da certificação e seus respectivos critérios avaliados em campo.
-          </p>
-        </div>
-        <div className="flex items-center gap-3 shrink-0">
-          <button 
-            onClick={() => setIsSecaoOpen(true)}
-            className="flex items-center gap-2 px-4.5 py-3 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-extrabold rounded-2xl transition-all duration-300 active:scale-95 shadow-xs cursor-pointer"
-          >
-            <Plus className="w-4 h-4 text-slate-600" />
-            <span>Nova Seção</span>
-          </button>
-          <button 
-            onClick={handleOpenCreate}
-            className="group relative flex items-center gap-2 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white px-5 py-3 rounded-2xl font-extrabold text-xs transition-all duration-300 shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-105 active:scale-95 cursor-pointer shrink-0"
-          >
-            <Plus className="w-4 h-4 transition-transform group-hover:rotate-90 duration-300" />
-            <span>Novo Critério</span>
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        badgeText="Matriz RTRS Oficial"
+        badgeIcon={<ClipboardList className="w-3.5 h-3.5" />}
+        title="Matriz RTRS de Auditoria"
+        subtitle="Gerencie os 5 Princípios da certificação e seus respectivos critérios avaliados em campo."
+        actions={
+          <>
+            <button
+              onClick={() => setIsSecaoOpen(true)}
+              className="flex items-center gap-2 px-4.5 py-3 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-extrabold rounded-2xl transition-all duration-300 active:scale-95 shadow-xs cursor-pointer"
+            >
+              <Plus className="w-4 h-4 text-slate-600" />
+              <span>Nova Seção</span>
+            </button>
+            <button
+              onClick={handleOpenCreate}
+              className="group relative flex items-center gap-2 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white px-5 py-3 rounded-2xl font-extrabold text-xs transition-all duration-300 shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-105 active:scale-95 cursor-pointer shrink-0"
+            >
+              <Plus className="w-4 h-4 transition-transform group-hover:rotate-90 duration-300" />
+              <span>Novo Critério</span>
+            </button>
+          </>
+        }
+      />
 
       <div className="flex flex-col lg:flex-row gap-6 items-start">
         {/* Menu Lateral de Seções (Princípios RTRS) com Motion */}

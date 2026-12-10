@@ -83,29 +83,29 @@ export default function Register() {
           signUpError.message?.toLowerCase().includes('already exists');
 
         if (isAlreadyRegistered) {
-          // Caso o produtor tenha sido pré-cadastrado pelo Técnico ou Gestor (com Senha@123) ou já tenha conta
-          let signInRes = await supabase.auth.signInWithPassword({
+          // Só permite prosseguir se o próprio usuário confirmar sua senha atual válida
+          const signInRes = await supabase.auth.signInWithPassword({
             email: cleanEmail,
             password
           });
 
-          if (signInRes.error) {
-            signInRes = await supabase.auth.signInWithPassword({
-              email: cleanEmail,
-              password: 'Senha@123'
-            });
-            if (!signInRes.error && signInRes.data.user) {
-              // Atualiza para a senha escolhida pelo produtor no formulário
-              await supabase.auth.updateUser({
-                password,
-                data: { full_name: cleanName, role: 'produtor', phone: cleanPhone }
-              });
-            }
+          if (signInRes.error || !signInRes.data.user) {
+            throw new Error(
+              'Este e-mail já possui cadastro na plataforma. Acesse a tela de Login com sua senha (ou com a senha inicial fornecida pela equipe técnica) ou utilize "Esqueceu a senha?".'
+            );
           }
 
-          if (signInRes.error || !signInRes.data.user) {
-            throw new Error('Este e-mail já possui cadastro ativo. Faça login na tela inicial ou utilize a senha padrão Senha@123.');
+          const { data: existingPerfil } = await supabase
+            .from('perfis')
+            .select('status')
+            .eq('id', signInRes.data.user.id)
+            .maybeSingle();
+
+          if (existingPerfil?.status === 'Inativo') {
+            await supabase.auth.signOut().catch(() => {});
+            throw new Error('Sua conta encontra-se inativa. Entre em contato com o Gestor do programa MS Sustentável.');
           }
+
           userId = signInRes.data.user.id;
         } else {
           throw signUpError;

@@ -5,6 +5,7 @@ import rtrsQuestionsJson from '../../data/rtrs_questions.json';
 import defaultAuditoriasJson from '../../data/default_auditorias.json';
 import { resolvePonderacao } from '../../components/auditoria/PanoramaScoreRTRS';
 import { cleanEvidenceUrl } from '../evidenceService';
+import { consolidateAuditCriterios } from '../rtrsScoreUtils';
 import {
   type AuditReportData,
   type PropriedadeReportInfo,
@@ -241,14 +242,15 @@ export async function buildAuditReportData(
     perguntas = rtrsQuestionsJson as any[];
   }
 
-  // 3. CARREGAR AS RESPOSTAS CONSOLIDADAS (Supabase + Dexie)
+  // 3. CARREGAR AS RESPOSTAS CONSOLIDADAS (Supabase + Dexie + sync_journal)
   const auditIdsToQuery = Array.from(
     new Set([targetAuditId, ...sisterAuditIds].filter(Boolean) as string[])
   );
 
-  const rawRespostas: any[] = [];
+  let serverRows: any[] = [];
+  let localRows: any[] = [];
+  let pendingJournalRows: any[] = [];
 
-  // Consulta ao Supabase
   if (auditIdsToQuery.length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
     try {
       const { data: dbResp, error: rErr } = await supabase
@@ -256,69 +258,43 @@ export async function buildAuditReportData(
         .select('id, auditoria_id, pergunta_id, conforme, nao_se_aplica, observacoes, evidencia_url, updated_at')
         .in('auditoria_id', auditIdsToQuery);
 
-      if (!rErr && dbResp && dbResp.length > 0) {
-        rawRespostas.push(...dbResp);
+      if (!rErr && dbResp) {
+        serverRows = dbResp;
       }
     } catch (e) {
       console.warn('[AuditReportData] Falha de rede ao consultar respostas no Supabase:', e);
     }
   }
 
-  // Consulta ao Dexie local (db.cached_respostas) e fusão com o Supabase
   if (auditIdsToQuery.length > 0) {
     try {
-      const localResp = await db.cached_respostas
-        .filter(r => auditIdsToQuery.includes(r.auditoria_id))
-        .toArray();
-      if (localResp && localResp.length > 0) {
-        rawRespostas.push(...localResp);
-      }
+      const [localResp, journalResp] = await Promise.all([
+        db.cached_respostas.filter(r => auditIdsToQuery.includes(r.auditoria_id)).toArray().catch(() => []),
+        targetAuditId ? db.sync_journal.where('auditoria_id').equals(targetAuditId).toArray().catch(() => []) : Promise.resolve([])
+      ]);
+      localRows = localResp;
+      pendingJournalRows = journalResp;
     } catch (e) {
-      console.warn('[AuditReportData] Falha ao consultar Dexie cached_respostas:', e);
+      console.warn('[AuditReportData] Falha ao consultar Dexie:', e);
     }
   }
 
-  // Mapear respostas deduplicando por pergunta_id (priorizando auditoria ativa e anotações do técnico)
-  const respostaPorPergunta = new Map<string, any>();
-  for (const resp of rawRespostas) {
-    const canonId = normalizePerguntaId(resp.pergunta_id);
-    const existing = respostaPorPergunta.get(canonId);
-    if (!existing) {
-      respostaPorPergunta.set(canonId, resp);
-    } else {
-      const existingIsDirect = existing.auditoria_id === targetAuditId;
-      const currentIsDirect = resp.auditoria_id === targetAuditId;
-      const existingHasObs = !!(existing.observacoes || existing.observacao);
-      const currentHasObs = !!(resp.observacoes || resp.observacao);
-
-      if (!existingIsDirect && currentIsDirect) {
-        respostaPorPergunta.set(canonId, resp);
-      } else if (existingIsDirect === currentIsDirect) {
-        // Se apenas um tem anotação do técnico, prioriza aquele com anotação!
-        if (!existingHasObs && currentHasObs) {
-          respostaPorPergunta.set(canonId, resp);
-        } else if (existingHasObs === currentHasObs) {
-          const timeEx = new Date(existing.updated_at || 0).getTime();
-          const timeCur = new Date(resp.updated_at || 0).getTime();
-          if (timeCur > timeEx) {
-            respostaPorPergunta.set(canonId, resp);
-          }
-        }
-      }
-    }
-  }
+  const { allCriterios: consolidatedAll } = consolidateAuditCriterios({
+    targetAuditId,
+    serverRows,
+    localRows,
+    pendingJournalRows,
+  });
 
   // 4. CONSTRUIR A LISTA DOS 115 CRITÉRIOS
   const criterios: CriterioReportItem[] = [];
   const naoConformidades: NaoConformidadePrioritaria[] = [];
 
-  for (const q of perguntas) {
-    const numCrit = q.numero_criterio || q.criterio || '';
-    const canonId = q.id ? normalizePerguntaId(q.id) : normalizePerguntaId(numCrit);
-    const secao = q.principle || q.secao || `Princípio ${extrairNumeroPrincipio(numCrit)}`;
-    const enunciadoLimpo = cleanQuestionText(q.enunciado || '');
-    const ponderacaoRaw = resolvePonderacao(numCrit, q.ponderacao);
-
+  for (const c of consolidatedAll) {
+    const numCrit = c.criterio || '';
+    const secao = c.secao || `Princípio ${extrairNumeroPrincipio(numCrit)}`;
+    const enunciadoLimpo = cleanQuestionText(c.enunciado || '');
+    const ponderacaoRaw = resolvePonderacao(numCrit, c.ponderacao);
     const prazoDesc =
       ponderacaoRaw === 'Imediato'
         ? '15 dias'
@@ -326,34 +302,28 @@ export async function buildAuditReportData(
         ? '60 dias'
         : '120 dias';
 
-    const resp = respostaPorPergunta.get(canonId) || respostaPorPergunta.get(q.id) || null;
-
     let status: 'Conforme' | 'Não Conforme' | 'Não se Aplica' | 'Pendente' = 'Pendente';
-    let observacao = '';
-    let evidenciaUrl: string | null = null;
-
-    if (resp) {
-      if (resp.nao_se_aplica === true || resp.nao_se_aplica === 'true' || resp.nao_se_aplica === 1) {
-        status = 'Não se Aplica';
-      } else if (resp.conforme === true || resp.conforme === 'true' || resp.conforme === 1) {
-        status = 'Conforme';
-      } else if (resp.conforme === false || resp.conforme === 'false' || resp.conforme === 0) {
-        status = 'Não Conforme';
-      }
-      observacao = cleanQuestionText(resp.observacoes || resp.observacao || '');
-      evidenciaUrl = cleanEvidenceUrl(resp.evidencia_url);
+    if (c.nao_se_aplica) {
+      status = 'Não se Aplica';
+    } else if (c.conforme === true) {
+      status = 'Conforme';
+    } else if (c.conforme === false) {
+      status = 'Não Conforme';
     }
 
+    const observacao = cleanQuestionText(c.observacao || '');
+    const evidenciaUrl = c.evidencia || null;
+
     const item: CriterioReportItem = {
-      id: canonId,
+      id: c.id,
       numero_criterio: numCrit,
-      secao: secao,
+      secao,
       enunciado: enunciadoLimpo,
       ponderacao: ponderacaoRaw,
       prazoEstimado: prazoDesc,
-      status: status,
-      observacao: observacao,
-      evidenciaUrl: evidenciaUrl
+      status,
+      observacao,
+      evidenciaUrl,
     };
 
     criterios.push(item);
@@ -361,11 +331,11 @@ export async function buildAuditReportData(
     if (status === 'Não Conforme') {
       naoConformidades.push({
         criterio: numCrit,
-        secao: secao,
+        secao,
         enunciado: enunciadoLimpo,
         prazo: prazoDesc,
         observacao: observacao || 'Sem anotações complementares registradas em campo.',
-        evidenciaUrl: evidenciaUrl
+        evidenciaUrl,
       });
     }
   }
@@ -391,8 +361,8 @@ export async function buildAuditReportData(
   const naoSeAplica = criterios.filter(c => c.status === 'Não se Aplica').length;
   const conformes = criterios.filter(c => c.status === 'Conforme').length;
   const naoConformes = criterios.filter(c => c.status === 'Não Conforme').length;
-  const aplicaveis = Math.max(0, totalPerguntas - naoSeAplica);
-  const scoreConformidade = aplicaveis > 0 ? Math.round((conformes / aplicaveis) * 100) : 100;
+  const aplicaveis = conformes + naoConformes;
+  const scoreConformidade = aplicaveis > 0 ? Math.round((conformes / aplicaveis) * 100) : (respondidas > 0 && naoSeAplica === respondidas ? 100 : 0);
 
   // Classificação
   const naoConformesImediatos = naoConformidades.filter(n => n.prazo.includes('15')).length;

@@ -1,104 +1,146 @@
-# 04. Segurança e Row Level Security (RLS)
+# 04. Segurança, Autenticação e Row Level Security (RLS)
 
-A plataforma **MS Sustentável** trata dados agronômicos confidenciais (ex: Cadastro Ambiental Rural) e portanto, possui uma arquitetura de segurança rigorosa enquadrada em princípios da LGPD, delegando toda a validação de autorização DIRETAMENTE para a camada de banco de dados do Supabase. O Frontend React é tratado como ambiente inseguro e não carrega lógicas de segurança sensíveis.
-
-## 1. O Conceito de RLS (Row Level Security)
-
-Nenhum usuário acessa tabelas inteiras. Toda tabela no banco possui políticas de segurança que validam o token JWT de quem está pedindo o dado e filtram os dados "no nível da linha" antes mesmo de devolver a resposta.
-
-### Função Helper: `is_gestor()` (SECURITY DEFINER)
-
-Criada na migration 032, esta função reutilizável verifica se o usuário logado é Gestor de duas formas:
-1. Via JWT claims: `request.jwt.claims -> 'user_metadata' ->> 'role' = 'gestor'`
-2. Via consulta direta à tabela `perfis`: `perfis.id = auth.uid() AND perfis.role = 'gestor'`
-
-É utilizada como condição padrão em todas as políticas RLS de tabelas onde o Gestor tem acesso total.
+A plataforma **MS Sustentável (APROSOJA/MS)** manipula dados fundiários, ambientais e cadastrais sensíveis (como códigos CAR/SIGEF, documentos comprobatórios, contatos de produtores e laudos de auditoria RTRS). Por isso, o controle de acesso **não confia no frontend React**: toda autorização é aplicada diretamente no PostgreSQL 17 (Supabase Cloud) por meio de **Políticas RLS `AS RESTRICTIVE`**, **Triggers de Proteção de Colunas** e **Edge Functions autenticadas**.
 
 ---
 
-### Casos Reais Aplicados no MS Sustentável:
+## 1. Arquitetura de Defesa em Profundidade
 
-#### Propriedades (Migration 039 — Isolamento por Perfil)
-- **Gestores e Técnicos:** Possuem visão global com `FOR ALL` — veem e gerenciam todas as propriedades. Validação via `perfis.role IN ('gestor', 'tecnico')`.
-- **Produtores:** Veem apenas fazendas onde `produtor_id = auth.uid()` OU onde o `produtor_id` corresponda a um perfil com o mesmo e-mail (`LOWER(email) = LOWER(auth.jwt() ->> 'email')`). Tentativas de acessar propriedades alheias retornam zero resultados sem erro.
+```mermaid
+flowchart TD
+    Browser[Frontend React / PWA] -->|JWT Bearer Token| Auth[Supabase Auth / GoTrue]
+    Browser -->|PostgREST + JWT| RLS[PostgreSQL 17 - RLS Guard Policies]
+    Browser -->|POST + Bearer JWT| Edge[Edge Function: send-reset-password]
 
-#### Auditorias
-- **Produtores:** Podem VER auditorias de suas próprias propriedades (via subquery em `propriedades.produtor_id`).
-- **Técnicos:** Gerenciam auditorias onde `tecnico_responsavel_id = auth.uid()`. A migration 012 expandiu a autonomia do técnico para operações completas.
-- **Gestores:** Acesso total via `is_gestor()`.
+    subgraph Guardrails no Banco de Dados
+        RLS --> Helpers[get_my_role() & is_active_user()]
+        RLS --> Restrictive[Políticas AS RESTRICTIVE por Tabela]
+        Restrictive --> Triggers[Triggers BEFORE INSERT/UPDATE]
+        Triggers --> Data[(Tabelas public.*)]
+    end
 
-#### Pendências (Migration 039)
-- **Gestores e Técnicos:** Veem e gerenciam todas as pendências.
-- **Produtores:** Veem apenas pendências vinculadas às suas propriedades (subquery cruzando `propriedade_id` com suas fazendas).
+    Edge -->|Valida JWT + role=gestor + status!=Inativo| AdminAPI[supabaseAdmin.auth.admin]
+```
 
-#### Respostas de Auditoria (Migrations 001/035)
-- **Produtores:** Podem VER respostas de auditorias de suas propriedades. Podem INSERIR/EDITAR respostas apenas quando a auditoria está em status "Autoavaliação".
-- **Técnicos:** Gerenciam respostas de auditorias sob sua responsabilidade.
+### Por que Políticas `AS RESTRICTIVE`?
 
-#### Perguntas RTRS (Migration 025)
-- Leitura liberada para todos os usuários autenticados (catálogo estático de referência).
+Na migration [`045_enforce_role_rls_policies.sql`](../supabase/migrations/045_enforce_role_rls_policies.sql) (aplicada em produção no Supabase Cloud como `20261126203256_enforce_role_rls_restrictive_policies`), todas as 9 tabelas de domínio receberam guardas explícitas criadas com `AS RESTRICTIVE`.
 
-#### Prospectos (Migration 032)
-- **Inserção:** Pública e anônima — qualquer visitante da Landing Page pode registrar interesse.
-- **Leitura:** Exclusiva do Gestor via `is_gestor()`.
-
-#### Produção de Crédito (Migration 032)
-- Gestor OU Produtor dono da propriedade vinculada. Técnicos são bloqueados.
-
-#### Grupos de Propriedades (Migration 032)
-- Leitura e escrita exclusivas do Gestor.
-
-#### Modelos de Documentos (Migration 032)
-- Leitura para todos os autenticados. Gerenciamento (INSERT, UPDATE, DELETE) exclusivo do Gestor.
-
-#### Aceite de Termos (Migration 032)
-- Leitura e inserção apenas pelo próprio produtor (`usuario_id = auth.uid()`) ou pelo Gestor.
-
-#### Documentos de Propriedade (Migration 044)
-- Acesso amplo: SELECT, INSERT, UPDATE, DELETE liberados para todos (autenticados e anônimos). *Nota: Revisar para produção.*
+No PostgreSQL, políticas `PERMISSIVE` são combinadas com **OR**, enquanto políticas `RESTRICTIVE` são combinadas com **AND** sobre o resultado final. Isso significa que:
+- Mesmo que exista uma política permissiva legada mais ampla em alguma tabela, **nenhuma operação é autorizada se violar a guarda `RESTRICTIVE`**.
+- Permite blindar integralmente o banco em produção sem operações destrutivas (`DROP POLICY`) em migrations aditivas.
 
 ---
 
-## 2. Autenticação e Fluxo de Acesso
+## 2. Funções Auxiliares `SECURITY DEFINER`
 
-### Autocadastro de Produtores
-Produtores podem se registrar diretamente via `/cadastro` com:
-- Nome completo, e-mail, telefone/WhatsApp, senha.
-- Dados opcionais da fazenda (código CAR/SIGEF, área de soja).
-- O cadastro utiliza `supabase.auth.signUp()` com metadados de perfil.
+Todas as funções críticas usam `SECURITY DEFINER` com `SET search_path = public` para evitar ataques de *search_path hijacking* e impedir recursão infinita de RLS (problema historicamente resolvido na migration `010`).
 
-### Login Resiliente
-O sistema de login possui uma estratégia em camadas:
-1. Tenta autenticação via Supabase Auth (`signInWithPassword`).
-2. Se falhar, busca o perfil na tabela `perfis` ou no dicionário de teste.
-3. Estabelece sessão fallback para desenvolvimento e ambientes com restrições de autenticação.
-
-### Recuperação de Senha
-- Páginas dedicadas: `/esqueci-a-senha` e `/redefinir-senha`.
-- Edge Function `send-reset-password` para gerenciar o fluxo de forma segura.
-
-### Funções `SECURITY DEFINER`
-Usadas com cautela para "furar" o RLS de maneira controlada:
-- `is_gestor()`: Valida se o usuário é gestor.
-- `cadastrar_prospeccao_completa()`: Operação transacional que insere em múltiplas tabelas protegidas.
-- `check_propriedade_pendencias()`: Trigger que valida integridade antes de certificar.
-- `check_email_exists()`: Verifica se um e-mail existe sem expor a tabela de perfis (migration 024/037).
+| Função | Assinatura / Retorno | Responsabilidade |
+|--------|----------------------|------------------|
+| `get_my_role()` | `RETURNS text` | Resolve o papel (`gestor`, `tecnico`, `produtor`) do usuário autenticado via `perfis.id = auth.uid()` ou fallback por e-mail em `auth.jwt()`, **exigindo `COALESCE(status, 'Ativo') <> 'Inativo'`**. Usuários inativos recebem `NULL`. |
+| `is_active_user()` | `RETURNS boolean` | Retorna `true` apenas se `auth.uid() IS NOT NULL` e `get_my_role() IS NOT NULL`. Bloqueia imediatamente contas inativadas em todas as consultas. |
+| `check_email_exists(email_input)` | `RETURNS boolean` | Verifica se um e-mail já está cadastrado no fluxo de autocadastro sem expor registros da tabela `perfis`. |
+| `check_recovery_eligibility(p_email)` | `RETURNS jsonb` | Valida no fluxo "Esqueci minha senha" se o e-mail existe e está ativo (`eligible`, `reason`), sem vazar metadados sensíveis do perfil. |
+| `reconciliar_perfil_produtor()` | `RETURNS void` | Vincula automaticamente o `auth.uid()` recém-autenticado ao registro pré-existente de `perfis` e suas `propriedades` quando a fazenda foi prospectada previamente por um técnico antes do produtor criar conta. |
+| `cadastrar_prospeccao_completa(...)` | `RETURNS jsonb` | Operação transacional controlada que cria/vincula perfil de produtor, propriedade e auditoria inicial em uma única chamada. |
+| `cleanup_duplicate_perfis()` | `RETURNS void` | Rotina de saneamento para consolidar perfis duplicados por e-mail durante migrações ou reconciliações. |
 
 ---
 
-## 3. Checklist Crítico de Segurança (Ambiente de Produção)
+## 3. Triggers de Proteção de Colunas Privilegiadas
 
-Para engenheiros de DevOps preparando o deploy definitivo do ambiente em Nuvem, certifique-se de:
+Mesmo quando um usuário tem permissão `UPDATE` em uma linha (por exemplo, o próprio perfil ou a própria fazenda), triggers `BEFORE INSERT/UPDATE` impedem escalação de privilégio e adulteração de campos administrativos:
 
-1. **Variáveis de Ambiente Protegidas:** As variáveis `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` são públicas para o Frontend. No entanto, a `VITE_GEMINI_API_KEY` e a `SUPABASE_SERVICE_ROLE_KEY` (Chave de administrador de banco) jamais devem vazar no repositório de frontend.
-2. **Revisão Integral de Tabelas:** O banco não deve possuir NENHUMA tabela com a opção `Enable RLS` desmarcada, caso contrário, estará permitindo um CRUD anônimo global em sua API REST nativa.
-   - *Atenção especial:* A tabela `documentos_propriedade` (migration 044) possui RLS habilitado mas com políticas permissivas (`USING (true)`) — revisar antes de produção.
-3. **CORS e Cabeçalhos:** Configurar no painel do Supabase a URL definitiva de produção (ex: `https://app.mssustentavel.gov.br`) e remover as origens abertas (`*` ou `localhost`) para prevenir ataques de Cross-Origin.
-4. **Supabase Storage:**
-   - O Bucket de documentos (como CNDs e laudos) deve estar marcado como **Privado**.
-   - O download e visualização de documentos deve exigir a emissão de URLs temporárias (`Signed URLs`).
-5. **Autenticação e Convites:**
-   - Evitar envios manuais de inserts no banco para criar usuários. Sempre utilizar as **Edge Functions** (`invite-user`) acionando o gatilho "oficial" de convites do Supabase para garantir logs de auditoria de conta e senhas não expostas.
-   - Para produtores que se autocadastram, garantir que o trigger `sync_profiles` (migration 009) está ativo para sincronizar `auth.users` com `perfis`.
-6. **Migrar API do Gemini:** Transferir a chamada da `VITE_GEMINI_API_KEY` do frontend para uma Edge Function dedicada, evitando exposição da chave no navegador.
-7. **Login Resiliente / Fallback:** Desativar o mecanismo de fallback (`setFallbackSession` e `TEST_USERS`) em produção, mantendo apenas autenticação real via Supabase Auth.
+1. **`protect_perfis_sensitive_fields` (`BEFORE INSERT OR UPDATE ON public.perfis`)**
+   - Executa `trg_protect_perfis_sensitive_fields()`.
+   - Se o chamador **não** for `gestor` (nem `service_role`/`postgres`):
+     - Em `INSERT`: força `NEW.role := 'produtor'` e `NEW.status := 'Ativo'` (para técnicos criando produtores na prospecção, mantém `NEW.role := 'produtor'`).
+     - Em `UPDATE`: sobrescreve `NEW.role := OLD.role` e `NEW.status := OLD.status`, impedindo que um produtor ou técnico promova a si mesmo a `gestor` ou reative uma conta bloqueada.
+
+2. **`protect_propriedades_privileged_fields` (`BEFORE UPDATE ON public.propriedades`)**
+   - Executa `trg_protect_propriedades_privileged_fields()`.
+   - Se o chamador for `produtor`, preserva obrigatoriamente `NEW.etapa := OLD.etapa`, `NEW.tecnico_id := OLD.tecnico_id` e `NEW.produtor_id := OLD.produtor_id`.
+   - O produtor pode editar dados cadastrais permitidos (como telefone/detalhes), mas **nunca** pode avançar a etapa de certificação ou transferir titularidade/técnico responsável.
+
+3. **`check_propriedade_pendencias` (Migration `019`)**
+   - Impede a homologação de certificação caso existam pendências abertas (`status <> 'Resolvida'`).
+
+---
+
+## 4. Matriz Real de Políticas RLS no Supabase Cloud
+
+O banco em produção possui **46 políticas ativas** nas **9 tabelas de domínio** (todas com `rls_enabled = true`). A tabela do PostGIS `spatial_ref_sys` tem acesso de API revogado (`047_revoke_api_spatial_ref_sys.sql`).
+
+| Tabela | Guardas `RESTRICTIVE` Ativas | Produtor | Técnico de Campo | Gestor |
+|--------|------------------------------|----------|------------------|--------|
+| `perfis` | `rls_guard_perfis_{sel,ins,upd,rem}` | Lê e edita apenas o próprio perfil (sem alterar `role`/`status`). Sem `DELETE`. | Lê perfis operacionais, insere apenas novos `produtor` (prospecção) e edita próprio perfil. Sem `DELETE`. | Acesso total (`SELECT`, `INSERT`, `UPDATE`, `DELETE`). |
+| `propriedades` | `rls_guard_propriedades_{sel,ins,upd,rem}` | Lê e atualiza apenas fazendas onde é titular (`produtor_id = auth.uid()` ou e-mail vinculado), sem alterar `etapa`/`tecnico_id`. Sem `DELETE`. | Lê todas as propriedades colaborativas; cria propriedades (prospecção) e atualiza fazendas de sua operação. | Acesso total. |
+| `auditorias` | `rls_guard_auditorias_{sel,ins,upd,rem}` | Lê apenas auditorias das próprias propriedades e pode atualizar status permitido na autoavaliação. | Lê, cria e atualiza auditorias das propriedades em campo. | Acesso total (inclusive deliberação e homologação). |
+| `respostas_auditoria` | `rls_guard_respostas_{sel,ins,upd,rem}` | Lê respostas das próprias auditorias; edita apenas durante fase de autoavaliação permitida. | Lê, insere, atualiza e remove evidências/respostas das auditorias em campo. | Acesso total. |
+| `pendencias` | `rls_guard_pendencias_{sel,ins,upd,rem}` | Lê pendências de suas propriedades e atualiza evidência/justificativa de resolução (submetendo para `Em Análise`). | Cria, lê, atualiza e aprova/rejeita pendências em campo. | Acesso total (inclusive exclusão). |
+| `documentos_propriedade` | `rls_guard_documentos_{sel,ins,upd,rem}` | Lê, envia e gerencia documentos apenas das próprias propriedades (blindado pela migration `045`, corrigindo a política aberta da `044`). | Lê e gerencia documentos das propriedades atendidas. | Acesso total. |
+| `perguntas_rtrs` | `rls_guard_perguntas_{ins,upd,rem}` | Apenas leitura (`SELECT`) do catálogo oficial de 115 critérios. | Apenas leitura (`SELECT`). | Leitura e escrita completa (CRUD de critérios). |
+| `imoveis_car` | `rls_guard_car_{ins,upd,rem}` + leitura pública | Leitura para autocompletar/mapa geográfico. Escrita bloqueada. | Leitura para mapa e prospecção. Escrita bloqueada. | Leitura e gestão administrativa. |
+| `imoveis_sigef` | `rls_guard_sigef_{ins,upd,rem}` + leitura pública | Leitura para autocompletar/mapa geográfico. Escrita bloqueada. | Leitura para mapa e prospecção. Escrita bloqueada. | Leitura e gestão administrativa. |
+
+> **Nota sobre tabelas da migration local `032`:** As tabelas `prospectos`, `producao_credito`, `grupos_propriedades`, `propriedades_grupos`, `modelos_documentos` e `aceite_termos` existem apenas nas migrations locais (`supabase/migrations/032_etapa1_novas_tabelas_rls.sql`) e **ainda não foram aplicadas no Supabase Cloud**. Quando forem aplicadas, devem herdar as mesmas funções `get_my_role()` / `is_active_user()` e guardas `RESTRICTIVE`.
+
+---
+
+## 5. Autenticação, Sessão e Recuperação de Senha
+
+### 5.1. Autenticação Real (Zero Fallback Inseguro)
+- **Remoção do legado de desenvolvimento:** Os antigos mecanismos de fallback em memória (`TEST_USERS` e `setFallbackSession`) foram **removidos** do `AuthContext.tsx` e do `Login.tsx`.
+- Todo login exige autenticação criptográfica real via `supabase.auth.signInWithPassword()`.
+- Após o login, o `AuthContext` carrega o registro correspondente em `public.perfis`. Caso `status === 'Inativo'`, a sessão é encerrada imediatamente (`signOut`) com alerta de acesso bloqueado.
+- Para produtores que realizaram autocadastro após terem sua fazenda cadastrada por um técnico, o cliente invoca `reconciliar_perfil_produtor()` para unificar o vínculo do `auth.uid()`.
+
+### 5.2. Fluxo de Autocadastro (`/cadastro`)
+1. O produtor preenche dados pessoais e informações da propriedade.
+2. O frontend consulta `check_email_exists` antes de submeter.
+3. Cria a conta no Supabase Auth (`signUp`) e inicializa o perfil (`produtor`) + propriedade + trilha de onboarding guiado.
+
+### 5.3. Fluxo de Recuperação de Senha (Autosserviço + Administrativo)
+
+O sistema suporta dois caminhos seguros de redefinição de senha:
+
+1. **Autosserviço pelo Usuário (`/esqueci-a-senha` → `/redefinir-senha`)**:
+   - O usuário informa o e-mail em `ForgotPassword.tsx`.
+   - O sistema consulta a RPC `check_recovery_eligibility(p_email)` (migration `049_password_recovery_rpc.sql`) para verificar se a conta existe e não está `Inativo`.
+   - Envia e-mail oficial via `supabase.auth.resetPasswordForEmail(email, { redirectTo: '<origin>/redefinir-senha' })`.
+   - Ao clicar no link recebido, o componente global `PasswordRecoveryRedirector` em `App.tsx` intercepta o evento `PASSWORD_RECOVERY` ou hash/token na URL e garante o redirecionamento imediato para `/redefinir-senha` (`ResetPassword.tsx`), onde `supabase.auth.updateUser({ password })` conclui a troca.
+
+2. **Link Administrativo pelo Gestor (Edge Function `send-reset-password`)**:
+   - Na tela [`GestorUsuarios.tsx`](../frontend/src/pages/gestor/GestorUsuarios.tsx), um Gestor ativo pode gerar um link de redefinição de senha para qualquer usuário ativo.
+   - A Edge Function [`supabase/functions/send-reset-password/index.ts`](../supabase/functions/send-reset-password/index.ts) está publicada como `ACTIVE` no Supabase Cloud (`verify_jwt: false` no gateway para evitar rejeições de CORS/preflight, realizando **validação estrita manual dentro da função**):
+     1. Exige cabeçalho `Authorization: Bearer <jwt>`.
+     2. Valida o token chamando `supabaseAdmin.auth.getUser(jwt)`.
+     3. Consulta `public.perfis` com `service_role` e exige `role === 'gestor'` e `status !== 'Inativo'` (retorna `403 Forbidden` caso contrário).
+     4. Verifica se o usuário-alvo não está `Inativo` (retorna `400`).
+     5. Chama `supabaseAdmin.auth.admin.generateLink({ type: 'recovery', email, options: { redirectTo } })` e devolve o `action_link` apenas ao gestor autenticado.
+
+---
+
+## 6. Política de Confidencialidade de Credenciais e `.env`
+
+O projeto adota regras rígidas documentadas em [`.agents/AGENTS.md`](../.agents/AGENTS.md) e protegidas pelo [`.gitignore`](../.gitignore):
+- Arquivos `.env`, `.env.*`, `*.env`, `keys.env` e `mcp_config.json` **nunca** são versionados no Git.
+- Chaves privilegiadas (`SUPABASE_SERVICE_ROLE_KEY`, senhas de banco e chaves privadas) existem exclusivamente no painel de **Secrets** do Supabase Cloud (Edge Functions) e jamais entram no bundle do frontend.
+- Nenhuma documentação, commit ou log deve conter tokens JWT reais, senhas ou chaves de API.
+
+---
+
+## 7. Checklist de Hardening para Produção
+
+Antes de liberar a plataforma em escala estadual com dados produtivos completos, acompanhar os itens abaixo:
+
+| Prioridade | Item | Estado Atual | Ação Recomendada |
+|------------|------|--------------|------------------|
+| **Alta** | RLS `RESTRICTIVE` nas 9 tabelas de domínio | **Implementado (Cloud)** | Manter revisão contínua ao criar novas tabelas (ex.: migration `032`). |
+| **Alta** | Remoção de login fallback / contas hardcoded | **Implementado** | Manter apenas autenticação real Supabase Auth. |
+| **Alta** | `VITE_GEMINI_API_KEY` no cliente | Exposta no bundle Vite | **Migrar** chamadas da API Gemini (`aiService.ts`) para uma Edge Function autenticada (ex.: `gemini-briefing`), removendo a chave do frontend. |
+| **Alta** | Buckets de Storage (`evidencias`, `documentos-e-midias`, `auditoria-evidencias`) | Atualmente `public = true` | **Converter para Privados** (`public = false`) com políticas RLS em `storage.objects` e emissão de `Signed URLs` temporárias no frontend. |
+| **Média** | URLs de Redirect do Supabase Auth | Necessita conferência por domínio | Cadastrar explicitamente o domínio Vercel de produção (`https://<dominio>/redefinir-senha` e `https://<dominio>/**`) em *Authentication → URL Configuration* e restringir origens abertas. |
+| **Média** | CORS na Edge Function `send-reset-password` | `Access-Control-Allow-Origin: *` | Restringir para a lista de domínios oficiais (produção Vercel + domínio institucional) após estabilização. |
+| **Média** | Criação de usuários por convite | `invite-user` existe apenas localmente | Publicar a Edge Function `invite-user` no Cloud para padronizar convites de técnicos e gestores com auditoria oficial. |

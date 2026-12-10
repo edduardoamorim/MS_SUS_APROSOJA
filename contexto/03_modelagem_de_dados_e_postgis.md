@@ -1,147 +1,219 @@
-# 03. Modelagem de Dados e Inteligência Geoespacial (PostGIS)
+# 03. Base de Dados Supabase Cloud, PostGIS, Storage e Dexie Offline
 
-O modelo de dados do **MS Sustentável** foi projetado para sustentar o complexo questionário da certificação RTRS, integrar a inteligência geográfica de cada propriedade e suportar os fluxos de prospecção, auditoria, documentação e termos de adesão.
-
-## 1. O "Casamento" dos Dados Geográficos (PostGIS)
-
-Como o Supabase utiliza **PostgreSQL**, ele suporta nativamente a extensão espacial **PostGIS**, que é a engrenagem mais poderosa do mundo para bancos de dados geoespaciais.
-
-- **Tipo Geometry:** Na tabela `propriedades`, a coluna `geom` não armazena um texto ou número simples; ela armazena a representação matemática vetorial da fazenda (o Polígono real com suas coordenadas de latitude e longitude).
-- **Consultas Espaciais (Spatial Queries):** Isso permite que o banco de dados responda perguntas complexas instantaneamente, como:
-  - *"Calcule a área desta fazenda em Hectares."* (`ST_Area`)
-  - *"Verifique se esta fazenda invade alguma Terra Indígena cadastrada."* (`ST_Intersects`)
-  - *"Encontre o município desta fazenda automaticamente."* (Função `auto_fetch_municipio` via trigger)
-- **Tratamento Seguro:** Todas as inserções e conversões de mapas vetoriais (ex: GeoJSON vindo do frontend) passam por funções de cast interno (`ST_GeomFromGeoJSON`) com projeção forçada (`ST_SetSRID(..., 4326)`) para garantir integridade.
-- **Auto-fetch de Geometrias:** A migration `027_auto_fetch_property_geom` configura busca automática de geometrias ao cadastrar propriedades via código CAR/SIGEF.
-- **Auto-fetch de Município:** A migration `028_auto_fetch_municipio` cruza automaticamente a geometria da fazenda com a camada de municípios via `ST_Intersects`.
+Este documento reflete o **estado real verificado diretamente no projeto Supabase Cloud** (PostgreSQL + PostGIS) cruzado com as migrations em `supabase/migrations/` e o banco local offline (`Dexie`).
 
 ---
 
-## 2. Estrutura Central de Tabelas (ERD)
+## 1. Diagrama Entidade-Relacionamento (ERD — Produção Cloud)
 
-A aplicação gira em torno do fluxo de auditoria e certificação, composta pelas seguintes entidades:
+```mermaid
+erDiagram
+    PERFIS ||--o{ PROPRIEDADES : "produtor_id (possui)"
+    PERFIS ||--o{ PROPRIEDADES : "tecnico_id (acompanha)"
+    PERFIS ||--o{ AUDITORIAS : "tecnico_responsavel_id"
+    PROPRIEDADES ||--o{ AUDITORIAS : "propriedade_id"
+    AUDITORIAS ||--o{ RESPOSTAS_AUDITORIA : "auditoria_id"
+    PERGUNTAS_RTRS ||--o{ RESPOSTAS_AUDITORIA : "pergunta_id"
+    PROPRIEDADES ||--o{ PENDENCIAS : "propriedade_id"
+    PERFIS ||--o{ PENDENCIAS : "criado_por / tecnico_responsavel_id"
+    PROPRIEDADES ||--o{ DOCUMENTOS_PROPRIEDADE : "propriedade_id"
+    PERFIS ||--o{ DOCUMENTOS_PROPRIEDADE : "criado_por"
 
-### `perfis` (Usuários da Plataforma)
-- `id` (UUID - Chave Primária, vinculado ao `auth.users`)
-- `nome`, `email` (Dados de identificação)
-- `role` (Texto: `gestor`, `tecnico`, `produtor`)
-- `regiao` (Texto - Região de atuação)
-- `telefone`, `whatsapp` (VARCHAR(50) - Campos de contato adicionados na migration 040)
-- `status` (Texto - Ex: "Ativo")
-- `fazendas_vinculadas` (Numérico - Contagem opcional)
-- *Comportamento:* Sincronizado automaticamente com `auth.users` via trigger (migration 009).
+    PERFIS {
+        uuid id PK
+        varchar nome
+        varchar email
+        varchar role
+        varchar regiao
+        varchar telefone
+        varchar status
+        int fazendas_vinculadas
+        boolean onboarding_concluido
+        jsonb onboarding_respostas
+        jsonb onboarding_alertas
+    }
 
-### `propriedades` (Cadastro das Fazendas)
-- `id` (UUID - Chave Primária)
-- `nome_fazenda`, `nome_produtor` (Dados cadastrais)
-- `produtor_id` (UUID - FK apontando para o dono na tabela de perfis/auth.users)
-- `codigo_car` (VARCHAR - Cadastro Ambiental Rural)
-- `codigo_sigef` (VARCHAR - Código SIGEF para imóveis certificados)
-- `origem_cadastro` (Texto: `CAR`, `SIGEF` ou `KML` - Método de importação)
-- `municipio` (Texto - Preenchido automaticamente via cruzamento PostGIS)
-- `telefone_produtor`, `email_produtor` (VARCHAR - Contato do produtor vinculado, migration 040)
-- `etapa` (Texto: `Prospecção`, `Auditoria Prévia`, `Auditoria Oficial` - Etapa macro do fluxo, migrations 042/043)
-- `geom` (Geometry/Polygon - O mapa da fazenda, SRID 4326)
-- *Regra RLS (migration 039):* Gestores e Técnicos veem todas. Produtores veem apenas fazendas onde `produtor_id` corresponda ao seu ID ou e-mail.
+    PROPRIEDADES {
+        uuid id PK
+        uuid produtor_id FK
+        uuid tecnico_id FK
+        varchar nome_fazenda
+        varchar nome_produtor
+        varchar codigo_car
+        varchar codigo_sigef
+        varchar origem_cadastro
+        varchar municipio
+        numeric area_soja_ha
+        varchar etapa
+        geometry geom
+    }
 
-### `auditorias` (A Jornada de Certificação)
-- `id` (UUID - Chave Primária)
-- `propriedade_id` (FK para a fazenda)
-- `tecnico_responsavel_id` (FK para o auditor de campo encarregado)
-- `data_agendamento` (TIMESTAMPTZ - Data alvo para a visita de campo)
-- `status` (Enum `status_auditoria`: `Autoavaliação`, `Visita de Campo`, `Em Análise`, `Certificada`)
-- `etapa` (Texto: `Prospecção`, `Auditoria Prévia`, `Auditoria Oficial` - Etapa macro, migrations 042/043)
-- *Trigger de Integridade (migration 019):* Impede a mudança de status para "Certificada" caso existam pendências não resolvidas na propriedade.
+    AUDITORIAS {
+        uuid id PK
+        uuid propriedade_id FK
+        uuid tecnico_responsavel_id FK
+        timestamptz data_agendamento
+        varchar status
+        varchar etapa
+    }
 
-### `perguntas_rtrs` (Catálogo de Critérios)
-- `id` (UUID - Chave Primária)
-- `secao` (Texto: "Ambiental", "Trabalhista", etc.)
-- `numero_criterio` (Texto: ex: "Criterio 4.1")
-- `enunciado` (A pergunta real que o auditor vai checar no campo)
-- `ativo` (Booleano - Permite desativar perguntas sem excluí-las, migration 005)
-- `ordem` (Inteiro - Ordenação personalizada, migration 022)
-- *Comportamento:* Tabela estática de referência. RLS permite leitura para todos os autenticados.
+    PERGUNTAS_RTRS {
+        uuid id PK
+        varchar secao
+        varchar numero_criterio
+        text criterio
+        text enunciado
+        varchar ponderacao
+        text orientacao
+        boolean ativo
+        int ordem
+    }
 
-### `respostas_auditoria` (Inspeção de Campo)
-- `id` (UUID - Chave Primária)
-- `auditoria_id` (FK para o evento de auditoria)
-- `pergunta_id` (FK para a pergunta do catálogo RTRS)
-- `conforme` (Booleano: Cumpre a regra ou não?)
-- `observacoes` (Anotações do auditor)
-- `evidencia_url` (Texto: Link para a foto/documento armazenado no Supabase Storage)
-- *Constraint:* UNIQUE (auditoria_id, pergunta_id) — uma pergunta não pode ser respondida duas vezes na mesma auditoria.
+    RESPOSTAS_AUDITORIA {
+        uuid id PK
+        uuid auditoria_id FK
+        uuid pergunta_id FK
+        boolean conforme
+        boolean nao_se_aplica
+        text observacoes
+        text evidencia_url
+    }
 
-### `pendencias` (Gestão de Anomalias)
-- `id` (UUID - Chave Primária)
-- `propriedade_id` (FK para a fazenda)
-- `titulo` (Texto - Título descritivo da pendência)
-- `descricao` (Texto - Detalhamento do problema)
-- `status` (Texto: `Pendente`, `Em Análise`, `Resolvida`)
-- `prazo` (TIMESTAMPTZ - Prazo para resolução)
-- `evidencia_url` (Texto - Link para arquivo de evidência)
-- `resolucao_descricao` (Texto - Descrição da resolução enviada pelo Produtor)
-- `motivo_rejeicao` (Texto - Motivo caso o Técnico rejeite a resolução, migration 030)
-- `criado_por` (UUID - Quem criou a pendência)
-- *Regra RLS (migration 039):* Gestores e Técnicos veem todas. Produtores veem apenas pendências de suas propriedades.
+    PENDENCIAS {
+        uuid id PK
+        uuid propriedade_id FK
+        uuid tecnico_responsavel_id FK
+        uuid criado_por FK
+        varchar titulo
+        text descricao
+        varchar status
+        date prazo
+        text resolucao_descricao
+        text motivo_rejeicao
+        text evidencia_url
+    }
 
----
-
-## 3. Tabelas Complementares (Etapa 1 — Migration 032)
-
-### `prospectos` (Captação de Leads)
-- `id`, `nome`, `email`, `telefone`, `nome_propriedade`, `municipio`, `mensagem`
-- `status` (Texto: `novo`, `em_atendimento`, `convertido`, `arquivado`)
-- *RLS:* Inserção pública anônima (qualquer visitante pode enviar). Leitura exclusiva do Gestor.
-
-### `producao_credito` (Dados de Safra e Créditos RTRS)
-- `id`, `propriedade_id` (FK), `ano_safra` (ex: "2025/2026")
-- `area_plantada_ha`, `producao_estimada_ton`, `volume_credito_rtrs` (NUMERIC(15,4))
-- `observacoes`
-- *RLS:* Gestor ou Produtor dono da propriedade. Técnicos bloqueados.
-
-### `grupos_propriedades` e `propriedades_grupos` (Agrupamento de Fazendas)
-- Permite agrupar fazendas logicamente por região ou programa.
-- `nome_grupo`, `regiao`, `descricao` + tabela associativa M:N.
-- *RLS:* Exclusivo do Gestor.
-
-### `modelos_documentos` (Templates de Documentação)
-- `id`, `titulo`, `descricao`, `categoria` (RH, Ambiental, Seguranca, Geral)
-- `arquivo_url`, `criado_por` (FK para auth.users)
-- *RLS:* Leitura para todos os autenticados. Gerenciamento exclusivo do Gestor.
-
-### `aceite_termos` (Assinaturas e Termos Legais)
-- `id`, `usuario_id` (FK), `propriedade_id` (FK)
-- `tipo_termo` (Adesao, Delegacao), `metodo` (GovBr, UploadManual)
-- `assinado_em`, `ip_origem`, `arquivo_pdf_url`, `hash_validacao`
-- *RLS:* Leitura e inserção apenas pelo próprio produtor ou pelo gestor.
-
-### `documentos_propriedade` (Documentos por Fazenda — Migration 044)
-- `id`, `propriedade_id` (FK), `nome`, `categoria` (default: Geral)
-- `arquivo_url`
-- *RLS:* Acesso amplo para todas as operações (SELECT, INSERT, UPDATE, DELETE) a usuários autenticados e anônimos.
-
-### `imoveis_car_sigef` (Importação CAR/SIGEF — Migrations 016/026/031)
-- Tabela auxiliar para importação e processamento de dados geoespaciais dos sistemas CAR e SIGEF nacionais.
-- Expandida com colunas adicionais na migration 031.
+    DOCUMENTOS_PROPRIEDADE {
+        uuid id PK
+        uuid propriedade_id FK
+        uuid criado_por FK
+        varchar nome
+        varchar categoria
+        text arquivo_url
+    }
+```
 
 ---
 
-## 4. Funções RPC (Remote Procedure Calls)
+## 2. Extensões Ativas no Supabase Cloud
 
-### `cadastrar_prospeccao_completa` (Migration 023)
-- Função transacional `SECURITY DEFINER` que cadastra, em uma única transação atômica:
-  1. Um Produtor (novo ou existente).
-  2. Uma ou mais Propriedades (com código CAR/SIGEF e geometria GeoJSON).
-  3. Auditorias auto-agendadas opcionais (com técnico vinculado).
-- Qualquer erro reverte toda a transação automaticamente.
+| Extensão | Versão | Schema | Finalidade |
+| :--- | :---: | :---: | :--- |
+| `postgis` | `3.3.7` | `public` | Armazenamento e consultas espaciais de polígonos (`SRID 4326`) |
+| `pgcrypto` | `1.3` | `extensions` | Criptografia, geração de hashes e suporte a autenticação |
+| `uuid-ossp` | `1.1` | `extensions` | Geração de chaves primárias UUID |
+| `supabase_vault` | `0.3.1` | `vault` | Cofre gerenciado de segredos do Postgres |
+| `pg_stat_statements` | `1.11` | `extensions` | Monitoramento de performance de queries SQL |
+| `plpgsql` | `1.0` | `pg_catalog` | Linguagem procedural para funções RPC e triggers |
 
-### `check_propriedade_pendencias` (Migration 019)
-- Trigger `BEFORE INSERT OR UPDATE` na tabela `auditorias`.
-- Bloqueia a certificação caso existam pendências com status diferente de "Resolvida".
+---
 
-### `is_gestor()` (Migration 032)
-- Função helper `SECURITY DEFINER` reutilizável em todas as políticas RLS.
-- Verifica se o usuário é Gestor via JWT claims ou consulta à tabela `perfis`.
+## 3. Catálogo Integral das Tabelas em Produção (`public`)
 
-### `auto_fetch_municipio` e `auto_fetch_property_geom` (Migrations 027/028)
-- Triggers automáticos que populam o município e a geometria da propriedade baseando-se no código CAR/SIGEF ao inserir ou atualizar registros.
+Todas as **9 tabelas de domínio** possuem **RLS ativado (`rls_enabled = true`)**.
+
+### 3.1. `public.perfis`
+Usuários da plataforma sincronizados com `auth.users`.
+- **PK:** `id (uuid)`
+- **Colunas:** `id`, `nome (varchar)`, `email (varchar)`, `role (varchar: gestor | tecnico | produtor)`, `regiao (varchar)`, `telefone (varchar)`, `fazendas_vinculadas (integer)`, `status (varchar: Ativo | Inativo)`, `onboarding_concluido (boolean)`, `onboarding_respostas (jsonb)`, `onboarding_alertas (jsonb)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+- **Trigger ativo:** `protect_perfis_sensitive_fields` (`BEFORE INSERT OR UPDATE` → `trg_protect_perfis_sensitive_fields()`).
+
+### 3.2. `public.propriedades`
+Cadastro fundiário e geoespacial das propriedades rurais.
+- **PK:** `id (uuid)`
+- **Colunas:** `id`, `produtor_id (uuid)`, `tecnico_id (uuid)`, `nome_fazenda (varchar)`, `nome_produtor (varchar)`, `codigo_car (varchar)`, `codigo_sigef (varchar)`, `origem_cadastro (varchar: CAR | SIGEF | KML | Mapa | Manual)`, `municipio (varchar)`, `area_soja_ha (numeric)`, `etapa (varchar: Prospecção | Auditoria Prévia | Auditoria Oficial)`, `geom (geometry PostGIS SRID 4326)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+- **Trigger ativo:** `protect_propriedades_privileged_fields` (`BEFORE UPDATE` → `trg_protect_propriedades_privileged_fields()`).
+- **Atenção:** Não existe coluna `status_certificacao` nesta tabela; o status atual é derivado da tabela `auditorias`.
+
+### 3.3. `public.auditorias`
+Eventos de autoavaliação, vistoria técnica e certificação de cada fazenda.
+- **PK:** `id (uuid)`
+- **Colunas:** `id`, `propriedade_id (uuid)`, `tecnico_responsavel_id (uuid)`, `data_agendamento (timestamptz)`, `status (varchar)`, `etapa (varchar)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+- **Valores usuais de `status`:** `'Autoavaliação'`, `'Em Andamento'`, `'Visita de Campo'`, `'Aguardando Aprovação'`, `'Em Análise'`, `'Acompanhamento'`, `'Certificada'`.
+
+### 3.4. `public.perguntas_rtrs`
+Catálogo dos **115 critérios oficiais RTRS**.
+- **PK:** `id (uuid)`
+- **Colunas:** `id`, `secao (varchar)`, `numero_criterio (varchar)`, `criterio (text)`, `enunciado (text)`, `ponderacao (varchar: Imediata | Curto Prazo | Médio Prazo)`, `orientacao (text)`, `ativo (boolean)`, `ordem (integer)`, `created_at (timestamptz)`.
+- **Padrão do campo `orientacao`**: pode conter blocos delimitados por `[INTERPRETAÇÃO NACIONAL - BRASIL]` e `[DIRETRIZES GERAIS]`, interpretados automaticamente pelo frontend.
+
+### 3.5. `public.respostas_auditoria`
+Respostas e evidências de cada indicador avaliado em campo ou autoavaliação.
+- **PK:** `id (uuid)` | **Unique:** `(auditoria_id, pergunta_id)`
+- **Colunas:** `id`, `auditoria_id (uuid)`, `pergunta_id (uuid)`, `conforme (boolean)`, `nao_se_aplica (boolean)`, `observacoes (text)` *(atenção: sempre no **plural**)*, `evidencia_url (text)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+
+### 3.6. `public.pendencias`
+Apontamentos de não conformidades, ajustes solicitados pelo Gestor e comprovações de regularização enviadas pelo Produtor.
+- **PK:** `id (uuid)`
+- **Colunas:** `id`, `propriedade_id (uuid)`, `titulo (varchar)`, `descricao (text)`, `status (varchar: Pendente | Em Análise | Resolvida)`, `prazo (date)`, `evidencia_url (text)`, `resolucao_descricao (text)`, `motivo_rejeicao (text)`, `criado_por (uuid)`, `tecnico_responsavel_id (uuid)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+- **Convenção interna:** Ajustes solicitados na reprovação do Gestor recebem prefixo `[AJUSTE GESTOR]` no `titulo` e são filtrados da visão do produtor quando internos.
+
+### 3.7. `public.documentos_propriedade`
+Documentos gerais anexados por propriedade (`CAR`, `LAU`, `EPI`, `Contrato`, `Outros`).
+- **PK:** `id (uuid)`
+- **Colunas:** `id`, `propriedade_id (uuid)`, `nome (varchar)`, `categoria (varchar)`, `arquivo_url (text)`, `criado_por (uuid)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+
+### 3.8. `public.imoveis_car` e `public.imoveis_sigef` (Bases Geoespaciais Auxiliares)
+- **`imoveis_car` (33 colunas, `rls = true`)**: malha fundiária SICAR/CAR de MS (`cod_imovel`, `codigosica`, `numerocar`, `municipio`, `uf`, `area_total_ha`, `area_ha`, `situacao_cadastral`, `geom`, entre outras), consultada ao digitar o código CAR no cadastro de propriedades.
+- **`imoveis_sigef` (16 colunas, `rls = true`)**: parcelas certificadas SIGEF/INCRA (`parcela_co`, `codigo_imo`, `municipio_`, `uf`, `area_area_`, `status`, `geom`, etc.).
+- **`spatial_ref_sys`**: tabela interna do PostGIS (`rls = false`, catálogo SRID).
+
+### 3.9. Diferença entre Migrations Locais e Supabase Cloud
+As tabelas definidas na migration local `032_etapa1_novas_tabelas_rls.sql` (`prospectos`, `producao_credito`, `grupos_propriedades`, `propriedades_grupos`, `modelos_documentos`, `aceite_termos`) existem nos scripts locais em `supabase/migrations/`, mas **não estão provisionadas no Supabase Cloud atual**. Antes de ativar módulos futuros que dependam delas (como assinatura de termos na tabela `aceite_termos`), a respectiva migration aditiva deverá ser aplicada no Cloud.
+
+---
+
+## 4. Funções RPC e Triggers Ativos no Supabase Cloud
+
+| Nome | Tipo / Assinatura | `SECURITY DEFINER` | Finalidade |
+| :--- | :--- | :---: | :--- |
+| `cadastrar_prospeccao_completa` | `(produtor_option, produtor_id, novo_produtor, propriedades_list, tecnico_id, auto_schedule) → jsonb` | Sim | Cadastro transacional atômico de produtor + múltiplas fazendas + auditorias iniciais |
+| `reconciliar_perfil_produtor` | `(p_auth_id, p_email, p_nome, p_telefone, p_regiao, p_role) → jsonb` | Sim | Reconcilia `auth.users`, `perfis` e propriedades vinculadas evitando perfis duplicados |
+| `check_email_exists` | `(p_email text) → boolean` | Sim | Verifica existência de e-mail cadastrado sem expor a tabela `perfis` |
+| `check_recovery_eligibility` | `(p_email text) → jsonb` | Sim | Retorna `{ exists, has_profile, active }` para validação segura no `/esqueci-a-senha` |
+| `get_my_role` | `() → text` | Sim | Retorna a role do usuário autenticado (`gestor`, `tecnico`, `produtor`) para uso em RLS |
+| `is_active_user` | `() → boolean` | Sim | Confirma que o usuário autenticado possui conta ativa (`status != 'Inativo'`) |
+| `cleanup_duplicate_perfis` | `() → void` | Não | Rotina de saneamento de registros duplicados em `perfis` |
+| `trg_protect_perfis_sensitive_fields` | `TRIGGER (BEFORE INSERT/UPDATE em perfis)` | Sim | Bloqueia alteração não autorizada de `role` e `status` por usuários não-gestores |
+| `trg_protect_propriedades_privileged_fields` | `TRIGGER (BEFORE UPDATE em propriedades)` | Sim | Impede produtores de alterarem campos de governança (`etapa`, `tecnico_id`) |
+| `rls_auto_enable` | `EVENT TRIGGER` | Sim | Garante ativação automática de RLS em novas tabelas criadas no schema `public` |
+
+---
+
+## 5. Supabase Storage (Buckets Ativos no Cloud)
+
+| Bucket | Visibilidade Atual | Uso na Aplicação |
+| :--- | :---: | :--- |
+| `evidencias` | Público | **Bucket principal** de fotos/PDFs das respostas RTRS, pendências e documentos gerais |
+| `documentos-e-midias` | Público | **Bucket de fallback** automático caso o upload em `evidencias` falhe |
+| `auditoria-evidencias` | Público | Bucket auxiliar legado mantido para compatibilidade de URLs históricas |
+
+> **Recomendação de Produção:** Ver checklist de hardening em [`04_seguranca_e_rls.md`](./04_seguranca_e_rls.md) sobre migração futura para buckets privados com *Signed URLs*.
+
+---
+
+## 6. Schema do Banco Offline Local (Dexie / IndexedDB v4)
+
+Definido em [`frontend/src/lib/offlineDb.ts`](../frontend/src/lib/offlineDb.ts) sob o banco `MSSustentavelLocalDB`:
+
+| Store IndexedDB | Chave Primária & Índices | Papel |
+| :--- | :--- | :--- |
+| `sync_journal` | `++id, [auditoria_id+pergunta_id], auditoria_id, status, created_at` | Journal atômico (WAL) de respostas, anexos blob e exclusões (`is_explicit_delete`) |
+| `outbox_mutations` | `++id, client_mutation_id, table, status, created_at, next_retry_at, [table+status]` | Fila genérica de mutações offline (`insert`, `update`, `upsert`, `delete`) com backoff |
+| `outbox_files` | `id, client_mutation_id, bucket, status, created_at, next_retry_at` | Fila dedicada de arquivos binários aguardando upload para o Storage |
+| `cached_perguntas` | `id, secao, numero_criterio, ordem` | Cache local dos 115 critérios RTRS |
+| `cached_auditorias` | `id, propriedade_id, tecnico_responsavel_id, status, data_agendamento, updated_at` | Cache local de auditorias e metadados das fazendas |
+| `cached_respostas` | `[auditoria_id+pergunta_id], auditoria_id, pergunta_id` | Espelho local das respostas para leitura instantânea (0ms) |
+| `cached_pendencias` | `id, propriedade_id, auditoria_id, status` | Cache local de pendências por fazenda |
+| `read_cache` | `key, updated_at` | Cache genérico chave-valor para consultas auxiliares |
+| `app_metadata` | `key` | Metadados de controle (ex.: timestamp da última preparação do Modo Campo) |

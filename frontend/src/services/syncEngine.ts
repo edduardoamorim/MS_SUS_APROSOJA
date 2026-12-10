@@ -70,6 +70,7 @@ class SyncEngine {
   private _offlineDebounceTimer: any = null;
   private _currentUser: any | null = null;
   private _currentSession: any | null = null;
+  private _lastAccessToken: string | null = null;
   private _consecutiveNetworkErrors: number = 0;
   private _hasPendingResync: boolean = false;
   private _activeSyncPromise: Promise<{ success: boolean; drained: number; errors: number }> | null = null;
@@ -200,9 +201,16 @@ class SyncEngine {
   }
 
   public setAuthContext(user: any | null, session: any | null): void {
+    const nextToken = session?.access_token || null;
+    const tokenChanged = Boolean(nextToken && nextToken !== this._lastAccessToken);
     this._currentUser = user;
     this._currentSession = session;
-    if (user && this._progress.phase === 'auth_required') {
+    if (nextToken) {
+      this._lastAccessToken = nextToken;
+    } else {
+      this._lastAccessToken = null;
+    }
+    if (tokenChanged && this._progress.phase === 'auth_required') {
       this.clearAuthError();
     }
   }
@@ -219,18 +227,135 @@ class SyncEngine {
   }
 
   public isUserAuthenticated(): boolean {
-    if (this._currentUser) return true;
-    if (this._currentSession) return true;
-    if (typeof localStorage !== 'undefined') {
-      const fallback = localStorage.getItem('ms_auth_fallback_session');
-      if (fallback) {
-        try {
-          const parsed = JSON.parse(fallback);
-          if (parsed?.user) return true;
-        } catch { /* ignore */ }
+    return Boolean(this._currentSession?.access_token);
+  }
+
+  private isRlsOrAuthError(err: any): boolean {
+    if (!err) return false;
+    const status = err.status ?? err.statusCode;
+    const code = err.code ? String(err.code) : '';
+    if (
+      status === 401 ||
+      status === 403 ||
+      String(status) === '401' ||
+      String(status) === '403' ||
+      code === '401' ||
+      code === '403' ||
+      code === '42501' ||
+      code === 'PGRST301'
+    ) {
+      return true;
+    }
+    const text = [err.message, err.error, err.details, err.hint]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return (
+      text.includes('row-level security') ||
+      text.includes('rls_guard') ||
+      text.includes('jwt') ||
+      text.includes('unauthorized') ||
+      text.includes('permission denied') ||
+      text.includes('not authenticated') ||
+      text.includes('invalid claim') ||
+      text.includes('token is expired') ||
+      text.includes('expired token')
+    );
+  }
+
+  private async ensureParentAuditoriaExists(auditoriaId: string): Promise<boolean> {
+    if (
+      !auditoriaId ||
+      auditoriaId.startsWith('mock-') ||
+      auditoriaId.startsWith('temp-') ||
+      auditoriaId.startsWith('assigned-pend-')
+    ) {
+      return false;
+    }
+
+    const { data: existingAud, error: checkAudErr } = await supabase
+      .from('auditorias')
+      .select('id')
+      .eq('id', auditoriaId)
+      .maybeSingle();
+
+    if (checkAudErr && this.isRlsOrAuthError(checkAudErr)) {
+      throw checkAudErr;
+    }
+    if (existingAud?.id) {
+      return true;
+    }
+
+    const cachedAud = await db.cached_auditorias.get(auditoriaId);
+    if (!cachedAud) {
+      return false;
+    }
+
+    const propId = cachedAud.propriedade_id || cachedAud.propriedades?.id;
+    if (!propId || propId.startsWith('mock-') || propId.startsWith('temp-')) {
+      return false;
+    }
+
+    const nowIso = new Date().toISOString();
+
+    const { data: existingProp, error: checkPropErr } = await supabase
+      .from('propriedades')
+      .select('id')
+      .eq('id', propId)
+      .maybeSingle();
+
+    if (checkPropErr && this.isRlsOrAuthError(checkPropErr)) {
+      throw checkPropErr;
+    }
+
+    if (!existingProp?.id && cachedAud.propriedades) {
+      const p: any = cachedAud.propriedades;
+      const propPayload: Record<string, any> = {
+        id: propId,
+        nome_fazenda: p.nome_fazenda || 'Fazenda',
+        nome_produtor: p.nome_produtor || 'Produtor Rural',
+        updated_at: nowIso
+      };
+      if (p.codigo_car !== undefined) propPayload.codigo_car = p.codigo_car;
+      if (p.codigo_sigef !== undefined) propPayload.codigo_sigef = p.codigo_sigef;
+      if (p.municipio !== undefined) propPayload.municipio = p.municipio;
+      if (p.etapa !== undefined) propPayload.etapa = p.etapa;
+      if (p.geom !== undefined) propPayload.geom = p.geom;
+
+      const { error: createPropErr } = await supabase
+        .from('propriedades')
+        .upsert([propPayload], { onConflict: 'id' });
+
+      if (createPropErr) {
+        if (this.isRlsOrAuthError(createPropErr)) throw createPropErr;
+        console.warn('[SYNC ENGINE] Aviso ao garantir propriedade pai na nuvem:', createPropErr);
       }
     }
-    return false;
+
+    const { error: createAudErr } = await supabase
+      .from('auditorias')
+      .upsert(
+        [
+          {
+            id: auditoriaId,
+            propriedade_id: propId,
+            tecnico_responsavel_id: cachedAud.tecnico_responsavel_id || this._currentUser?.id || null,
+            status: cachedAud.status || 'Em Andamento',
+            etapa: cachedAud.etapa || 'Prospecção',
+            data_agendamento: cachedAud.data_agendamento || nowIso.split('T')[0],
+            updated_at: nowIso
+          }
+        ],
+        { onConflict: 'id' }
+      );
+
+    if (createAudErr) {
+      if (this.isRlsOrAuthError(createAudErr)) throw createAudErr;
+      console.warn('[SYNC ENGINE] Aviso ao garantir auditoria pai na nuvem:', createAudErr);
+      return false;
+    }
+
+    return true;
   }
 
   public subscribe(listener: StatusListener): () => void {
@@ -248,11 +373,6 @@ class SyncEngine {
         detail: { counts }
       }));
     }
-    if (this._progress.phase === 'auth_required' && this.isUserAuthenticated()) {
-      this._progress.phase = this._connectionState === 'OFFLINE' ? 'offline' : 'idle';
-      this._progress.errorMessage = null;
-    }
-
     if (!this._isSyncing && this._progress.phase !== 'success' && this._progress.phase !== 'partial_failure' && this._progress.phase !== 'auth_required' && this._progress.phase !== 'error') {
       this._progress.phase = this._connectionState === 'OFFLINE' ? 'offline' : 'idle';
       this._progress.totalItems = counts.total;
@@ -548,7 +668,33 @@ class SyncEngine {
       } catch (e) {}
     }
 
-    const eligibleMutations = [...Array.from(mutMap.values()), ...nonAuditMutations];
+    const tablePriority: Record<string, number> = {
+      perfis: 1,
+      propriedades: 2,
+      auditorias: 3,
+      respostas_auditoria: 4,
+      pendencias: 5
+    };
+    const parentTables = new Set(['perfis', 'propriedades', 'auditorias']);
+    const parentMutations = nonAuditMutations
+      .filter(m => parentTables.has(m.table))
+      .sort((a, b) => {
+        const prioA = tablePriority[a.table] || 99;
+        const prioB = tablePriority[b.table] || 99;
+        if (prioA !== prioB) return prioA - prioB;
+        return (a.id || 0) - (b.id || 0);
+      });
+    const childMutations = [
+      ...Array.from(mutMap.values()),
+      ...nonAuditMutations.filter(m => !parentTables.has(m.table))
+    ].sort((a, b) => {
+      const prioA = tablePriority[a.table] || 99;
+      const prioB = tablePriority[b.table] || 99;
+      if (prioA !== prioB) return prioA - prioB;
+      return (a.id || 0) - (b.id || 0);
+    });
+
+    const eligibleMutations = [...parentMutations, ...childMutations];
     const eligibleFiles = await getEligibleFiles(forceAll);
     const totalItems = eligibleJournal.length + eligibleFiles.length + eligibleMutations.length;
 
@@ -584,53 +730,62 @@ class SyncEngine {
     this._isSyncing = true;
     this._syncStartTime = Date.now();
 
-    // PASSO A: Validação Prévia de Sessão Auth (Unificada com AuthContext e Fallback)
+    // PASSO A: Validação Prévia de Sessão Auth (Exige JWT real do Supabase para cumprir RLS)
     try {
-      const isAuth = this.isUserAuthenticated();
-      let session = this._currentSession;
+      let session = this._currentSession?.access_token ? this._currentSession : null;
 
-      if (!session) {
+      if (!session?.access_token) {
         try {
           const { data: sessionData } = await supabase.auth.getSession();
-          session = sessionData?.session || null;
+          if (sessionData?.session?.access_token) {
+            session = sessionData.session;
+            this._currentSession = session;
+            this._lastAccessToken = session.access_token;
+          }
         } catch (sErr) {
           console.warn('[SyncEngine] Aviso ao consultar getSession:', sErr);
         }
       }
 
-      // Se não há sessão do Supabase nem usuário ativo no AuthContext/LocalStorage:
-      if (!session && !isAuth) {
-        let refreshed = false;
+      if (!session?.access_token) {
         try {
           const { data: refData, error: refErr } = await supabase.auth.refreshSession();
-          if (!refErr && refData?.session) {
+          if (!refErr && refData?.session?.access_token) {
             session = refData.session;
-            refreshed = true;
+            this._currentSession = session;
+            this._lastAccessToken = session.access_token;
           }
         } catch (rErr) {
           console.warn('[SyncEngine] Falha ao tentar refresh silencioso:', rErr);
         }
+      }
 
-        if (!refreshed && !this.isUserAuthenticated()) {
-          console.warn('[SyncEngine] Nenhum usuário autenticado detectado. Pausando envio.');
-          this._isSyncing = false;
-          this._syncStartTime = 0;
-          this._progress = {
-            phase: 'auth_required',
-            totalItems,
-            completedItems: 0,
-            progressPercent: 0,
-            errorMessage: 'Faça login novamente para transmitir os dados de campo salvos no aparelho.'
-          };
-          this.notify();
-          return { success: false, drained: 0, errors: totalItems };
-        }
-      } else if (session) {
-        // Se faltando menos de 5 minutos para expirar o JWT, renova
+      if (!session?.access_token) {
+        console.warn('[SyncEngine] Nenhuma sessão Supabase com JWT válido detectada. Pausando envio sem alterar itens da fila.');
+        this._isSyncing = false;
+        this._syncStartTime = 0;
+        this._progress = {
+          phase: 'auth_required',
+          totalItems,
+          completedItems: 0,
+          progressPercent: 0,
+          errorMessage: 'Faça login novamente para transmitir os dados de campo salvos no aparelho.'
+        };
+        this.notify();
+        return { success: false, drained: 0, errors: 0 };
+      } else {
+        // Se faltando menos de 5 minutos para expirar o JWT, renova preventivamente
         const expiresAt = session.expires_at || 0;
         const nowSeconds = Math.floor(Date.now() / 1000);
         if (expiresAt - nowSeconds < 300) {
-          await supabase.auth.refreshSession().catch((e: any) => console.warn('[SyncEngine] Erro ao renovar token preventivamente:', e));
+          const { data: refData } = await supabase.auth.refreshSession().catch((e: any) => {
+            console.warn('[SyncEngine] Erro ao renovar token preventivamente:', e);
+            return { data: null };
+          });
+          if (refData?.session?.access_token) {
+            this._currentSession = refData.session;
+            this._lastAccessToken = refData.session.access_token;
+          }
         }
       }
     } catch (authErr) {
@@ -657,8 +812,286 @@ class SyncEngine {
     let drainedCount = 0;
     let errorCount = 0;
     let hadPhysicalNetworkFailure = false;
+    let hadAuthFailure = false;
+
+    const processMutationsList = async (mutationsList: OutboxMutation[], fileUrlMap: Map<string, string>) => {
+      for (let j = 0; j < mutationsList.length; j++) {
+        if (hadAuthFailure || hadPhysicalNetworkFailure) break;
+        const mutation = mutationsList[j];
+        if (!mutation.id) continue;
+
+        const currentPercent = Math.round((drainedCount / totalItems) * 100);
+        this._progress = {
+          phase: 'syncing',
+          totalItems,
+          completedItems: drainedCount,
+          progressPercent: currentPercent,
+          currentItemType: 'checklist',
+          currentItemLabel: `Sincronizando ${mutation.table} (${drainedCount + 1} de ${totalItems})...`
+        };
+        this.notify();
+
+        console.groupCollapsed(`[SYNC ENGINE] Mutação #${mutation.id} (${mutation.table} - ${mutation.action})`);
+        console.log('Payload original:', mutation.payload);
+
+        try {
+          if (!mutation.payload || typeof mutation.payload !== 'object' || Object.keys(mutation.payload).length === 0) {
+            console.error('[SYNC ENGINE] Payload vazio ou corrompido. Isolando na DLQ.');
+            await markMutationDeadLetter(mutation.id, 'Payload nulo ou vazio no IndexedDB', 'EMPTY_PAYLOAD');
+            errorCount++;
+            console.groupEnd();
+            continue;
+          }
+
+          await markMutationStatus(mutation.id, 'syncing');
+
+          const payload = { ...mutation.payload };
+          if (payload.evidencia_url !== null && mutation.file_ids && mutation.file_ids.length > 0) {
+            for (const fid of mutation.file_ids) {
+              if (fileUrlMap.has(fid)) {
+                payload.evidencia_url = fileUrlMap.get(fid);
+              } else {
+                const savedFile = await db.outbox_files.get(fid);
+                if (savedFile?.public_url) {
+                  payload.evidencia_url = savedFile.public_url;
+                }
+              }
+            }
+            payload.updated_at = payload.updated_at || new Date().toISOString();
+          }
+
+          if (mutation.table === 'pendencias') {
+            if ('auditoria_id' in payload) {
+              delete payload.auditoria_id;
+            }
+          }
+
+          if (mutation.table === 'auditorias') {
+            if ('propriedades' in payload) {
+              delete payload.propriedades;
+            }
+          }
+
+          if (mutation.table === 'respostas_auditoria') {
+            if (payload.pergunta_id) {
+              payload.pergunta_id = normalizePerguntaId(payload.pergunta_id);
+            }
+            if (payload.conforme === null || payload.conforme === undefined) {
+              payload.conforme = false;
+            }
+            if (payload.nao_se_aplica !== undefined) {
+              payload.nao_se_aplica = !!payload.nao_se_aplica;
+            }
+
+            if (payload.auditoria_id && (payload.auditoria_id.startsWith('mock-') || payload.auditoria_id.startsWith('assigned-pend-') || payload.auditoria_id.startsWith('temp-'))) {
+              try {
+                const cachedAud = await db.cached_auditorias.get(payload.auditoria_id);
+                const targetPropId = cachedAud?.propriedade_id;
+                if (targetPropId && !targetPropId.startsWith('mock-')) {
+                  const { data: realAudit } = await supabase
+                    .from('auditorias')
+                    .select('id')
+                    .eq('propriedade_id', targetPropId)
+                    .order('created_at', { ascending: false })
+                    .limit(1)
+                    .maybeSingle();
+                  if (realAudit?.id) {
+                    payload.auditoria_id = realAudit.id;
+                    await db.outbox_mutations.update(mutation.id, { payload });
+                  }
+                }
+              } catch (reconErr) {
+                console.warn('[SYNC ENGINE] Aviso ao tentar reconciliar auditoria sintética:', reconErr);
+              }
+            }
+          }
+
+          const executeMutationRequest = async (): Promise<any> => {
+            if (mutation.action === 'upsert') {
+              const opts = mutation.on_conflict ? { onConflict: mutation.on_conflict } : undefined;
+              const { error } = await supabase.from(mutation.table).upsert(payload, opts);
+              return error;
+            } else if (mutation.action === 'insert') {
+              if ((mutation.table === 'propriedades' || mutation.table === 'auditorias') && payload.id) {
+                const { error } = await supabase.from(mutation.table).upsert(payload, { onConflict: 'id' });
+                return error;
+              }
+              const { error } = await supabase.from(mutation.table).insert(payload);
+              return error;
+            } else if (mutation.action === 'update') {
+              let query = supabase.from(mutation.table).update(payload);
+              if (mutation.match_key) {
+                Object.entries(mutation.match_key).forEach(([k, v]) => {
+                  query = query.eq(k, v);
+                });
+              } else if (payload.id) {
+                query = query.eq('id', payload.id);
+              }
+              const { error } = await query;
+              return error;
+            } else if (mutation.action === 'delete') {
+              let query = supabase.from(mutation.table).delete();
+              if (mutation.match_key) {
+                Object.entries(mutation.match_key).forEach(([k, v]) => {
+                  query = query.eq(k, v);
+                });
+              } else if (payload.id) {
+                query = query.eq('id', payload.id);
+              }
+              const { error } = await query;
+              return error;
+            }
+            return null;
+          };
+
+          let responseError: any = await executeMutationRequest();
+
+          if (responseError && this.isRlsOrAuthError(responseError)) {
+            console.warn('[SYNC ENGINE] Erro de autenticação/RLS na mutação. Tentando refreshSession()...');
+            try {
+              const { data: refData, error: refErr } = await supabase.auth.refreshSession();
+              if (!refErr && refData?.session?.access_token) {
+                this._currentSession = refData.session;
+                this._lastAccessToken = refData.session.access_token;
+                responseError = await executeMutationRequest();
+              }
+            } catch (e) {
+              console.warn('[SYNC ENGINE] Falha no refresh durante mutação:', e);
+            }
+          }
+
+          if (responseError && this.isRlsOrAuthError(responseError)) {
+            console.warn('[SYNC ENGINE] Bloqueio de autenticação/RLS persistente na mutação. Preservando como pending para novo login.');
+            await markMutationStatus(mutation.id, 'pending');
+            hadAuthFailure = true;
+            console.groupEnd();
+            break;
+          }
+
+          if (
+            responseError &&
+            mutation.table === 'respostas_auditoria' &&
+            payload.auditoria_id &&
+            (responseError.code === '23503' || responseError.message?.includes('auditoria_id') || responseError.details?.includes('auditorias'))
+          ) {
+            try {
+              const ensured = await this.ensureParentAuditoriaExists(payload.auditoria_id);
+              if (ensured) {
+                responseError = await executeMutationRequest();
+              }
+            } catch (fkErr: any) {
+              if (this.isRlsOrAuthError(fkErr)) {
+                await markMutationStatus(mutation.id, 'pending');
+                hadAuthFailure = true;
+                console.groupEnd();
+                break;
+              }
+            }
+          }
+
+          if (responseError && this.isRlsOrAuthError(responseError)) {
+            await markMutationStatus(mutation.id, 'pending');
+            hadAuthFailure = true;
+            console.groupEnd();
+            break;
+          }
+
+          if (!responseError) {
+            await removeMutation(mutation.id);
+
+            if (mutation.file_ids && mutation.file_ids.length > 0) {
+              for (const fid of mutation.file_ids) {
+                await removeFile(fid);
+              }
+            }
+
+            if (mutation.table === 'respostas_auditoria' && payload.auditoria_id && payload.pergunta_id) {
+              try {
+                const cached = await db.cached_respostas.get([payload.auditoria_id, payload.pergunta_id]);
+                if (cached) {
+                  await db.cached_respostas.put({
+                    ...cached,
+                    evidencia_url: payload.evidencia_url,
+                    updated_at: payload.updated_at || new Date().toISOString(),
+                    evidencia_uploaded_at: payload.evidencia_url ? (cached.evidencia_uploaded_at || payload.updated_at || new Date().toISOString()) : null,
+                    data_envio: payload.evidencia_url ? (cached.data_envio || payload.updated_at || new Date().toISOString()) : null
+                  });
+                }
+              } catch {}
+            }
+
+            drainedCount++;
+            await this.notify();
+            this._consecutiveNetworkErrors = 0;
+            console.groupEnd();
+            continue;
+          }
+
+          const isPhysicalNetworkError =
+            responseError.message?.includes('Failed to fetch') ||
+            responseError.message?.includes('NetworkError') ||
+            responseError.message?.includes('network connection lost') ||
+            responseError.code === 'PGRST000';
+
+          if (isPhysicalNetworkError) {
+            hadPhysicalNetworkFailure = true;
+            this._consecutiveNetworkErrors++;
+            const nextAttempts = (mutation.attempts || 0) + 1;
+            const backoffSec = this.calculateBackoffSeconds(nextAttempts);
+            const nextRetry = new Date(Date.now() + backoffSec * 1000).toISOString();
+            await markMutationRetry(mutation.id, nextAttempts, nextRetry, 'network_timeout', responseError.message || 'Conexão física interrompida');
+            errorCount++;
+            console.groupEnd();
+            break;
+          } else {
+            console.warn('[SYNC ENGINE] Erro permanente de validação/schema na mutação. Movendo para Dead-Letter Queue:', responseError);
+            await markMutationDeadLetter(mutation.id, responseError.message || JSON.stringify(responseError), responseError.code);
+            errorCount++;
+            console.groupEnd();
+            continue;
+          }
+        } catch (mErr: any) {
+          if (this.isRlsOrAuthError(mErr)) {
+            await markMutationStatus(mutation.id, 'pending');
+            hadAuthFailure = true;
+            console.groupEnd();
+            break;
+          }
+          const isPhysicalNet =
+            mErr.name === 'AbortError' ||
+            mErr.message?.includes('Failed to fetch') ||
+            mErr.message?.includes('NetworkError') ||
+            !navigator.onLine;
+
+          if (isPhysicalNet) {
+            hadPhysicalNetworkFailure = true;
+            this._consecutiveNetworkErrors++;
+            const nextAttempts = (mutation.attempts || 0) + 1;
+            const backoffSec = this.calculateBackoffSeconds(nextAttempts);
+            const nextRetry = new Date(Date.now() + backoffSec * 1000).toISOString();
+            await markMutationRetry(mutation.id, nextAttempts, nextRetry, 'network_timeout', mErr.message);
+            errorCount++;
+            console.groupEnd();
+            break;
+          } else {
+            await markMutationDeadLetter(mutation.id, mErr.message || 'Erro inesperado na execução', 'EXCEPTION');
+            errorCount++;
+            console.groupEnd();
+            continue;
+          }
+        }
+      }
+    };
 
     try {
+      // =========================================================================
+      // FASE 0: ENTIDADES PAI PRIMEIRO (perfis -> propriedades -> auditorias)
+      // Garante que fazendas e vistorias criadas offline existam antes das respostas!
+      // =========================================================================
+      if (parentMutations.length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+        await processMutationsList(parentMutations, new Map());
+      }
+
       // =========================================================================
       // ETAPA 2A: FAST BATCH UPSERT PARA RESPOSTAS DE TEXTO / SEM MÍDIA
       // Agrupa e transmite todas as respostas sem foto em um único HTTP POST para o Supabase
@@ -667,7 +1100,8 @@ class SyncEngine {
       const mediaJournalItems: SyncJournalItem[] = [];
 
       for (const item of eligibleJournal) {
-        const hasMedia = item.file_blob || (item.evidencia_url && item.evidencia_url.startsWith('data:'));
+        const isExplicitDel = item.is_explicit_delete === true || item.evidencia_url === null;
+        const hasMedia = item.file_blob || (item.evidencia_url && item.evidencia_url.startsWith('data:')) || isExplicitDel;
         if (!hasMedia) {
           textJournalItems.push(item);
         } else {
@@ -675,7 +1109,7 @@ class SyncEngine {
         }
       }
 
-      if (textJournalItems.length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+      if (!hadAuthFailure && !hadPhysicalNetworkFailure && textJournalItems.length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
         console.log(`[SYNC ENGINE] Otimização: Enviando ${textJournalItems.length} respostas textuais em lote atômico...`);
         const groups = new Map<string, SyncJournalItem[]>();
         for (const item of textJournalItems) {
@@ -685,6 +1119,7 @@ class SyncEngine {
         }
 
         for (const [audId, items] of groups.entries()) {
+          if (hadAuthFailure || hadPhysicalNetworkFailure) break;
           if (typeof navigator !== 'undefined' && !navigator.onLine) {
             hadPhysicalNetworkFailure = true;
             break;
@@ -713,51 +1148,90 @@ class SyncEngine {
             }
           }
 
+          try {
+            await this.ensureParentAuditoriaExists(targetAudId);
+          } catch (fkEnsureErr: any) {
+            if (this.isRlsOrAuthError(fkEnsureErr)) {
+              hadAuthFailure = true;
+              break;
+            }
+          }
+
           const nowIso = new Date().toISOString();
-          const batchPayload = items.map(item => {
+          const existingCachedList = await db.cached_respostas.where('auditoria_id').equals(targetAudId).toArray();
+          const existingCachedMap = new Map(existingCachedList.map(c => [normalizePerguntaId(c.pergunta_id), c]));
+
+          const batchWithUrl: any[] = [];
+          const batchWithoutUrl: any[] = [];
+          const cacheUpdates: any[] = [];
+
+          for (const item of items) {
             const canonicalId = normalizePerguntaId(item.pergunta_id);
-            const isExplicitDelete = item.is_explicit_delete === true || item.evidencia_url === null;
-            return {
+            const existingCached = existingCachedMap.get(canonicalId);
+            const rawUrl =
+              item.evidencia_url && !item.evidencia_url.startsWith('blob:') && !item.evidencia_url.startsWith('data:')
+                ? item.evidencia_url
+                : existingCached?.evidencia_url && !existingCached.evidencia_url.startsWith('blob:') && !existingCached.evidencia_url.startsWith('data:')
+                ? existingCached.evidencia_url
+                : null;
+
+            const basePayload = {
               auditoria_id: targetAudId,
               pergunta_id: canonicalId,
               conforme: item.conforme ?? false,
               nao_se_aplica: item.nao_se_aplica ?? false,
               observacoes: item.observacoes || '',
-              evidencia_url: isExplicitDelete ? null : (item.evidencia_url && !item.evidencia_url.startsWith('blob:') ? item.evidencia_url : null),
               updated_at: nowIso
             };
-          });
 
-          try {
-            let { error: batchErr } = await supabase
+            if (rawUrl) {
+              batchWithUrl.push({ ...basePayload, evidencia_url: rawUrl });
+            } else {
+              batchWithoutUrl.push(basePayload);
+            }
+
+            cacheUpdates.push({
+              ...basePayload,
+              evidencia_url: rawUrl ?? existingCached?.evidencia_url ?? null,
+              data_envio: nowIso
+            });
+          }
+
+          const runSubBatch = async (rows: any[]): Promise<any> => {
+            if (rows.length === 0) return null;
+            let { error } = await supabase
               .from('respostas_auditoria')
-              .upsert(batchPayload, { onConflict: 'auditoria_id,pergunta_id' });
+              .upsert(rows, { onConflict: 'auditoria_id,pergunta_id' });
 
-            if (batchErr && ((batchErr as any).code === '401' || batchErr.message?.toLowerCase().includes('jwt'))) {
-              const { data: refData } = await supabase.auth.refreshSession();
-              if (refData?.session) {
+            if (error && this.isRlsOrAuthError(error)) {
+              const { data: refData, error: refErr } = await supabase.auth.refreshSession();
+              if (!refErr && refData?.session?.access_token) {
+                this._currentSession = refData.session;
+                this._lastAccessToken = refData.session.access_token;
                 const retry = await supabase
                   .from('respostas_auditoria')
-                  .upsert(batchPayload, { onConflict: 'auditoria_id,pergunta_id' });
-                batchErr = retry.error;
+                  .upsert(rows, { onConflict: 'auditoria_id,pergunta_id' });
+                error = retry.error;
               }
+            }
+            return error;
+          };
+
+          try {
+            let batchErr = await runSubBatch(batchWithUrl);
+            if (!batchErr) {
+              batchErr = await runSubBatch(batchWithoutUrl);
+            }
+
+            if (batchErr && this.isRlsOrAuthError(batchErr)) {
+              console.warn('[SYNC ENGINE] Erro de autenticação/RLS no lote. Pausando envio sem perder itens.');
+              hadAuthFailure = true;
+              break;
             }
 
             if (!batchErr) {
-              // Atualiza cache local
-              const cacheUpdates = batchPayload.map(p => ({
-                auditoria_id: p.auditoria_id,
-                pergunta_id: p.pergunta_id,
-                conforme: p.conforme,
-                nao_se_aplica: p.nao_se_aplica,
-                observacoes: p.observacoes,
-                evidencia_url: p.evidencia_url,
-                updated_at: nowIso,
-                data_envio: nowIso
-              }));
               await db.cached_respostas.bulkPut(cacheUpdates);
 
-              // Remove do journal
               const journalIdsToDelete = items.map(i => i.id).filter(Boolean) as number[];
               if (journalIdsToDelete.length > 0) {
                 await db.sync_journal.bulkDelete(journalIdsToDelete);
@@ -773,6 +1247,10 @@ class SyncEngine {
               mediaJournalItems.push(...items);
             }
           } catch (batchEx: any) {
+            if (this.isRlsOrAuthError(batchEx)) {
+              hadAuthFailure = true;
+              break;
+            }
             const isNet = !navigator.onLine || batchEx.name === 'AbortError' || batchEx.message?.includes('Failed to fetch');
             if (isNet) {
               hadPhysicalNetworkFailure = true;
@@ -794,6 +1272,7 @@ class SyncEngine {
       // Passo D: Deleção Segura do Journal (após status 200/201 do Postgres)
       // =========================================================================
       for (let j = 0; j < mediaJournalItems.length; j++) {
+        if (hadAuthFailure || hadPhysicalNetworkFailure) break;
         const item = mediaJournalItems[j];
         if (!item.auditoria_id || !item.pergunta_id) continue;
 
@@ -860,14 +1339,12 @@ class SyncEngine {
                     contentType: safeMime
                   });
 
-                if (uploadRes.error && (
-                  (uploadRes.error as any).statusCode === '401' ||
-                  uploadRes.error.message?.toLowerCase().includes('jwt') ||
-                  uploadRes.error.message?.toLowerCase().includes('token')
-                )) {
-                  console.log('[SYNC ENGINE] Token expirado no upload do journal. Tentando refresh silencioso...');
+                if (uploadRes.error && this.isRlsOrAuthError(uploadRes.error)) {
+                  console.log('[SYNC ENGINE] Token expirado/RLS no upload do journal. Tentando refresh silencioso...');
                   const { data: refData } = await supabase.auth.refreshSession();
-                  if (refData?.session) {
+                  if (refData?.session?.access_token) {
+                    this._currentSession = refData.session;
+                    this._lastAccessToken = refData.session.access_token;
                     uploadRes = await supabase.storage
                       .from('evidencias')
                       .upload(storagePath, safeBlob, {
@@ -917,9 +1394,11 @@ class SyncEngine {
                 }
               }
 
-              // 3. Se ambos os buckets falharem, verifica se foi queda física de internet ou se podemos usar fallback DataURL Base64 para garantir salvamento no banco!
+              // 3. Se ambos os buckets falharem, verifica se foi erro de Auth/RLS ou queda física de internet antes de usar fallback DataURL Base64
               if (!uploadedSuccessfully) {
-                const errStr = String(lastStorageError?.message || lastStorageError || '');
+                if (this.isRlsOrAuthError(lastStorageError)) {
+                  throw lastStorageError;
+                }
                 const isPhysicalOffline = typeof navigator !== 'undefined' && !navigator.onLine;
                 if (isPhysicalOffline) {
                   throw lastStorageError || new Error('Dispositivo sem conexão física para upload');
@@ -952,16 +1431,18 @@ class SyncEngine {
             }
           }
 
-          // Se for exclusão explícita, expurga arquivos do Storage e assegura remoteEvidenciaUrl = null
+          // Se for exclusão explícita, expurga arquivos do Storage (ambos buckets) e assegura remoteEvidenciaUrl = null
           if (isExplicitDelete) {
             remoteEvidenciaUrl = null;
             try {
               const prefix1 = `evidencia_${item.auditoria_id}_${canonicalPerguntaId}`;
               const prefix2 = `${item.auditoria_id}_${canonicalPerguntaId}`;
-              const [res1, res2, res3] = await Promise.all([
+              const [res1, res2, res3, resSec1, resSec2] = await Promise.all([
                 supabase.storage.from('evidencias').list('', { search: prefix1 }),
                 supabase.storage.from('evidencias').list('', { search: prefix2 }),
-                supabase.storage.from('evidencias').list('evidencias', { search: prefix2 })
+                supabase.storage.from('evidencias').list('evidencias', { search: prefix2 }),
+                supabase.storage.from('documentos-e-midias').list('', { search: prefix1 }),
+                supabase.storage.from('documentos-e-midias').list('', { search: prefix2 })
               ]);
               const filesToDelete: string[] = [];
               if (res1.data) res1.data.forEach((f: any) => filesToDelete.push(f.name));
@@ -970,6 +1451,14 @@ class SyncEngine {
               if (item.storage_path) filesToDelete.push(item.storage_path);
               if (filesToDelete.length > 0) {
                 await supabase.storage.from('evidencias').remove([...new Set(filesToDelete)]);
+              }
+
+              const secFilesToDelete: string[] = [];
+              if (resSec1.data) resSec1.data.forEach((f: any) => secFilesToDelete.push(f.name));
+              if (resSec2.data) resSec2.data.forEach((f: any) => secFilesToDelete.push(f.name));
+              if (item.storage_path) secFilesToDelete.push(item.storage_path);
+              if (secFilesToDelete.length > 0) {
+                await supabase.storage.from('documentos-e-midias').remove([...new Set(secFilesToDelete)]);
               }
             } catch (stDelErr) {
               console.warn('[SYNC ENGINE] Aviso ao remover arquivos do storage para item excluído:', stDelErr);
@@ -1035,13 +1524,21 @@ class SyncEngine {
             }
           }
 
-          // Leitura fresca de db.cached_respostas para pegar o valor mais recente caso o usuário tenha clicado em Conforme durante upload
+          // Releitura fresca de sync_journal e cached_respostas para detectar remoção concorrente durante o upload
           let currentConforme = item.conforme ?? false;
           let currentNaoSeAplica = item.nao_se_aplica ?? false;
           let currentObservacoes = item.observacoes || '';
           let freshCachedEvidenciaUrl: string | null = null;
+          let effectiveExplicitDelete = isExplicitDelete;
           try {
-            const freshCached = await db.cached_respostas.get([item.auditoria_id, canonicalPerguntaId]);
+            const [latestJournal, freshCached] = await Promise.all([
+              db.sync_journal.where('[auditoria_id+pergunta_id]').equals([item.auditoria_id, canonicalPerguntaId]).first(),
+              db.cached_respostas.get([item.auditoria_id, canonicalPerguntaId])
+            ]);
+
+            if (latestJournal && (latestJournal.is_explicit_delete === true || latestJournal.evidencia_url === null)) {
+              effectiveExplicitDelete = true;
+            }
             if (freshCached) {
               if (freshCached.conforme !== undefined && freshCached.conforme !== null) {
                 currentConforme = freshCached.conforme;
@@ -1052,13 +1549,30 @@ class SyncEngine {
               if (freshCached.observacoes) {
                 currentObservacoes = freshCached.observacoes;
               }
-              if (freshCached.evidencia_url && typeof freshCached.evidencia_url === 'string' && !freshCached.evidencia_url.startsWith('blob:')) {
+              if (freshCached.evidencia_url === null) {
+                const cachedMs = new Date(freshCached.updated_at || 0).getTime();
+                const itemMs = new Date(item.updated_at || 0).getTime();
+                if (cachedMs > itemMs) {
+                  effectiveExplicitDelete = true;
+                }
+              } else if (freshCached.evidencia_url && typeof freshCached.evidencia_url === 'string' && !freshCached.evidencia_url.startsWith('blob:')) {
                 freshCachedEvidenciaUrl = freshCached.evidencia_url;
               }
             }
           } catch {}
 
-          let finalEvidenciaUrl: string | null = isExplicitDelete
+          // Se foi removido durante o upload, apaga o arquivo recém-subido do Storage antes do upsert
+          if (effectiveExplicitDelete && !isExplicitDelete && item.storage_path) {
+            try {
+              const cleanStoragePath = item.storage_path.replace(/^evidencias\//, '');
+              await Promise.all([
+                supabase.storage.from('evidencias').remove([cleanStoragePath]),
+                supabase.storage.from('documentos-e-midias').remove([cleanStoragePath])
+              ]);
+            } catch {}
+          }
+
+          let finalEvidenciaUrl: string | null = effectiveExplicitDelete
             ? null
             : (remoteEvidenciaUrl || freshCachedEvidenciaUrl || (item.evidencia_url && !item.evidencia_url.startsWith('blob:') ? item.evidencia_url : null));
 
@@ -1073,7 +1587,7 @@ class SyncEngine {
 
           // BLINDAGEM DE OURO: Só inclui evidencia_url se for exclusão explícita OU se tiver uma URL válida.
           // NUNCA envia evidencia_url: null quando for apenas alteração de conformidade/observação!
-          if (isExplicitDelete) {
+          if (effectiveExplicitDelete) {
             payload.evidencia_url = null;
           } else if (finalEvidenciaUrl) {
             payload.evidencia_url = finalEvidenciaUrl;
@@ -1084,16 +1598,14 @@ class SyncEngine {
             .from('respostas_auditoria')
             .upsert(payload, { onConflict: 'auditoria_id,pergunta_id' });
 
-          // Se erro 401 no Postgres, tenta refresh silencioso
-          if (pgErr && (
-            (pgErr as any).code === '401' ||
-            pgErr.message?.toLowerCase().includes('jwt') ||
-            pgErr.message?.toLowerCase().includes('token')
-          )) {
-            console.log('[SYNC ENGINE] Token expirado no Postgres upsert. Tentando refresh silencioso...');
+          // Se erro 401/RLS no Postgres, tenta refresh silencioso
+          if (pgErr && this.isRlsOrAuthError(pgErr)) {
+            console.log('[SYNC ENGINE] Token expirado/RLS no Postgres upsert. Tentando refresh silencioso...');
             try {
               const { data: refData } = await supabase.auth.refreshSession();
-              if (refData?.session) {
+              if (refData?.session?.access_token) {
+                this._currentSession = refData.session;
+                this._lastAccessToken = refData.session.access_token;
                 const retry = await supabase
                   .from('respostas_auditoria')
                   .upsert(payload, { onConflict: 'auditoria_id,pergunta_id' });
@@ -1104,34 +1616,21 @@ class SyncEngine {
             }
           }
 
-          // Se erro 23503 (Foreign Key: auditoria_id ainda não existe na tabela remota auditorias), cria ou reconcilia a auditoria pai automaticamente!
+          // Se erro 23503 (Foreign Key: auditoria_id ainda não existe na tabela remota auditorias), cria ou reconcilia a auditoria pai automaticamente via cache local (NUNCA em fazenda aleatória!)
           if (pgErr && ((pgErr as any).code === '23503' || pgErr.message?.includes('auditoria_id') || pgErr.details?.includes('auditorias'))) {
             console.warn('[SYNC ENGINE] Erro 23503 detectado (auditoria pai ausente no servidor). Reconciliando/criando auditoria pai automaticamente...');
             try {
-              const cachedAud = await db.cached_auditorias.get(targetAuditoriaId);
-              let propId = cachedAud?.propriedade_id;
-              if (!propId || propId.startsWith('mock-')) {
-                const { data: anyProp } = await supabase.from('propriedades').select('id').limit(1).maybeSingle();
-                propId = anyProp?.id;
+              const ensured = await this.ensureParentAuditoriaExists(targetAuditoriaId);
+              if (ensured) {
+                const retryFk = await supabase
+                  .from('respostas_auditoria')
+                  .upsert(payload, { onConflict: 'auditoria_id,pergunta_id' });
+                pgErr = retryFk.error;
               }
-              if (propId) {
-                const { error: createAudErr } = await supabase.from('auditorias').upsert([{
-                  id: targetAuditoriaId,
-                  propriedade_id: propId,
-                  tecnico_responsavel_id: cachedAud?.tecnico_responsavel_id || this._currentUser?.id || null,
-                  status: cachedAud?.status || 'Em Andamento',
-                  data_agendamento: cachedAud?.data_agendamento || nowIso,
-                  updated_at: nowIso
-                }], { onConflict: 'id' });
-
-                if (!createAudErr) {
-                  const retryFk = await supabase
-                    .from('respostas_auditoria')
-                    .upsert(payload, { onConflict: 'auditoria_id,pergunta_id' });
-                  pgErr = retryFk.error;
-                }
+            } catch (fkRecErr: any) {
+              if (this.isRlsOrAuthError(fkRecErr)) {
+                throw fkRecErr;
               }
-            } catch (fkRecErr) {
               console.warn('[SYNC ENGINE] Aviso ao auto-criar auditoria pai para 23503:', fkRecErr);
             }
           }
@@ -1163,11 +1662,11 @@ class SyncEngine {
             conforme: currentConforme ?? false,
             nao_se_aplica: currentNaoSeAplica ?? false,
             observacoes: currentObservacoes || '',
-            evidencia_url: isExplicitDelete ? null : (payload.evidencia_url || freshCachedEvidenciaUrl || null),
+            evidencia_url: effectiveExplicitDelete ? null : (payload.evidencia_url || freshCachedEvidenciaUrl || null),
             numero_criterio: item.numero_criterio,
             updated_at: nowIso,
-            evidencia_uploaded_at: (!isExplicitDelete && (payload.evidencia_url || freshCachedEvidenciaUrl)) ? nowIso : null,
-            data_envio: (!isExplicitDelete && (payload.evidencia_url || freshCachedEvidenciaUrl)) ? nowIso : null
+            evidencia_uploaded_at: (!effectiveExplicitDelete && (payload.evidencia_url || freshCachedEvidenciaUrl)) ? nowIso : null,
+            data_envio: (!effectiveExplicitDelete && (payload.evidencia_url || freshCachedEvidenciaUrl)) ? nowIso : null
           });
           console.log('[SYNC ENGINE] Passo C Concluído: Cache local atualizado com URL definitiva.');
 
@@ -1209,6 +1708,14 @@ class SyncEngine {
           drainedCount++;
           console.groupEnd();
         } catch (itemErr: any) {
+          if (this.isRlsOrAuthError(itemErr)) {
+            console.warn('[SYNC ENGINE] Erro de autenticação/RLS no item do journal. Mantendo como pending e pausando ciclo.');
+            await markJournalItemStatus(item.auditoria_id, item.pergunta_id, 'pending');
+            hadAuthFailure = true;
+            console.groupEnd();
+            break;
+          }
+
           errorCount++;
           const errMsg = itemErr?.message || String(itemErr);
           console.error(`[SYNC ENGINE] Falha ao processar item [${item.auditoria_id}, ${item.pergunta_id}] do journal:`, errMsg);
@@ -1269,6 +1776,7 @@ class SyncEngine {
       });
 
       for (let i = 0; i < eligibleFiles.length; i++) {
+        if (hadAuthFailure || hadPhysicalNetworkFailure) break;
         const file = eligibleFiles[i];
 
         // Atualiza progresso autêntico antes de iniciar a operação
@@ -1345,16 +1853,14 @@ class SyncEngine {
           }
           let finalUpErr = upErr;
 
-          // Se erro 401 / JWT expirado, tenta renovação silenciosa de token
-          if (finalUpErr && (
-            (finalUpErr as any).statusCode === '401' ||
-            finalUpErr.message?.toLowerCase().includes('jwt') ||
-            finalUpErr.message?.toLowerCase().includes('token')
-          )) {
-            console.log('[SYNC ENGINE] Token expirado no upload. Tentando refresh silencioso...');
+          // Se erro 401/RLS / JWT expirado, tenta renovação silenciosa de token
+          if (finalUpErr && this.isRlsOrAuthError(finalUpErr)) {
+            console.log('[SYNC ENGINE] Token expirado/RLS no upload. Tentando refresh silencioso...');
             try {
               const { data: refData, error: refErr } = await supabase.auth.refreshSession();
-              if (!refErr && refData?.session) {
+              if (!refErr && refData?.session?.access_token) {
+                this._currentSession = refData.session;
+                this._lastAccessToken = refData.session.access_token;
                 try {
                   const { error: retryUpErr } = await supabase.storage
                     .from(file.bucket)
@@ -1370,6 +1876,14 @@ class SyncEngine {
               }
             } catch (e) {
               console.warn('[SYNC ENGINE] Falha ao tentar refresh no upload:', e);
+            }
+
+            if (finalUpErr && this.isRlsOrAuthError(finalUpErr)) {
+              console.warn('[SYNC ENGINE] Erro de autenticação/RLS persistente no upload de arquivo. Preservando como pending.');
+              await markFileStatus(file.id, file.public_url ? 'uploaded_pending_db' : 'pending');
+              hadAuthFailure = true;
+              console.groupEnd();
+              break;
             }
           }
 
@@ -1432,8 +1946,22 @@ class SyncEngine {
                 const nowIso = new Date().toISOString();
 
                 try {
-                  const cached = await db.cached_respostas.get([audId, canonPergId]);
-                  await supabase
+                  const [latestJournal, cached] = await Promise.all([
+                    db.sync_journal.where('[auditoria_id+pergunta_id]').equals([audId, canonPergId]).first(),
+                    db.cached_respostas.get([audId, canonPergId])
+                  ]);
+
+                  if (latestJournal && (latestJournal.is_explicit_delete === true || latestJournal.evidencia_url === null)) {
+                    console.log(`[SYNC ENGINE] Arquivo órfão ${file.id} descartado pois a evidência foi excluída pelo usuário.`);
+                    await removeFile(file.id);
+                    drainedCount++;
+                    console.groupEnd();
+                    continue;
+                  }
+
+                  await this.ensureParentAuditoriaExists(audId);
+
+                  const { error: reconUpsertErr } = await supabase
                     .from('respostas_auditoria')
                     .upsert({
                       auditoria_id: audId,
@@ -1444,6 +1972,18 @@ class SyncEngine {
                       evidencia_url: publicUrl,
                       updated_at: nowIso
                     }, { onConflict: 'auditoria_id,pergunta_id' });
+
+                  if (reconUpsertErr) {
+                    await markFileStatus(file.id, 'uploaded_pending_db', publicUrl, reconUpsertErr.message);
+                    if (this.isRlsOrAuthError(reconUpsertErr)) {
+                      hadAuthFailure = true;
+                      console.groupEnd();
+                      break;
+                    }
+                    errorCount++;
+                    console.groupEnd();
+                    continue;
+                  }
 
                   await db.cached_respostas.put({
                     auditoria_id: audId,
@@ -1458,8 +1998,17 @@ class SyncEngine {
                     data_envio: cached?.data_envio || nowIso
                   });
                   console.log(`[SYNC ENGINE] Reconciliação direta de evidência concluída para ${audId} / ${canonPergId}`);
-                } catch (reconErr) {
+                } catch (reconErr: any) {
+                  await markFileStatus(file.id, 'uploaded_pending_db', publicUrl, reconErr?.message);
+                  if (this.isRlsOrAuthError(reconErr)) {
+                    hadAuthFailure = true;
+                    console.groupEnd();
+                    break;
+                  }
+                  errorCount++;
                   console.warn('[SYNC ENGINE] Aviso ao atualizar respostas_auditoria diretamente:', reconErr);
+                  console.groupEnd();
+                  continue;
                 }
               }
 
@@ -1530,337 +2079,10 @@ class SyncEngine {
         }
       }
 
-      // PASSO C: Processar Mutações no Postgres (outbox_mutations com ISOLAMENTO POR REGISTRO)
-      const shouldAttemptMutations = !hadPhysicalNetworkFailure || (typeof navigator !== 'undefined' && navigator.onLine);
-      if (shouldAttemptMutations) {
-        for (let j = 0; j < eligibleMutations.length; j++) {
-          const mutation = eligibleMutations[j];
-          if (!mutation.id) continue;
-
-          // Atualiza progresso autêntico
-          const currentPercent = Math.round((drainedCount / totalItems) * 100);
-          this._progress = {
-            phase: 'syncing',
-            totalItems,
-            completedItems: drainedCount,
-            progressPercent: currentPercent,
-            currentItemType: 'checklist',
-            currentItemLabel: `Sincronizando ${mutation.table} (${drainedCount + 1} de ${totalItems})...`
-          };
-          this.notify();
-
-          console.groupCollapsed(`[SYNC ENGINE] Mutação #${mutation.id} (${mutation.table} - ${mutation.action})`);
-          console.log('Payload original:', mutation.payload);
-
-          try {
-            // Validação de integridade do payload
-            if (!mutation.payload || typeof mutation.payload !== 'object' || Object.keys(mutation.payload).length === 0) {
-              console.error('[SYNC ENGINE] Payload vazio ou corrompido. Isolando na DLQ.');
-              await markMutationDeadLetter(mutation.id, 'Payload nulo ou vazio no IndexedDB', 'EMPTY_PAYLOAD');
-              errorCount++;
-              console.groupEnd();
-              continue; // AVANÇA PARA O PRÓXIMO!
-            }
-
-            await markMutationStatus(mutation.id, 'syncing');
-
-                        // Injeta URLs públicas geradas das fotos no payload correspondente (SE NÃO FOR REMOÇÃO)
-            const payload = { ...mutation.payload };
-            if (payload.evidencia_url !== null && mutation.file_ids && mutation.file_ids.length > 0) {
-              for (const fid of mutation.file_ids) {
-                if (fileUrlMap.has(fid)) {
-                  payload.evidencia_url = fileUrlMap.get(fid);
-                } else {
-                  // Fallback resiliente: recupera URL já gravada no Dexie em outbox_files
-                  const savedFile = await db.outbox_files.get(fid);
-                  if (savedFile?.public_url) {
-                    payload.evidencia_url = savedFile.public_url;
-                  }
-                }
-              }
-              payload.updated_at = payload.updated_at || new Date().toISOString();
-            }
-
-            // CORREÇÃO 2: Sanitização da restrição NOT NULL na coluna 'conforme'
-            // CORREÇÃO 4: Reconciliação de auditorias sintéticas
-            if (mutation.table === 'pendencias') {
-              if ('auditoria_id' in payload) {
-                delete payload.auditoria_id;
-              }
-            }
-
-            if (mutation.table === 'auditorias') {
-              if ('propriedades' in payload) {
-                delete payload.propriedades;
-              }
-            }
-
-            if (mutation.table === 'respostas_auditoria') {
-              if (payload.pergunta_id) {
-                payload.pergunta_id = normalizePerguntaId(payload.pergunta_id);
-              }
-              if (payload.conforme === null || payload.conforme === undefined) {
-                console.warn(`[SYNC ENGINE] Sanitizando payload de respostas_auditoria #${mutation.id}: 'conforme' é null/undefined. Aplicando fallback 'false' para cumprir NOT NULL.`);
-                payload.conforme = false;
-              }
-              if (payload.nao_se_aplica !== undefined) {
-                payload.nao_se_aplica = !!payload.nao_se_aplica;
-              }
-
-              if (payload.auditoria_id && (payload.auditoria_id.startsWith('mock-') || payload.auditoria_id.startsWith('assigned-pend-') || payload.auditoria_id.startsWith('temp-'))) {
-                try {
-                  const cachedAud = await db.cached_auditorias.get(payload.auditoria_id);
-                  const targetPropId = cachedAud?.propriedade_id;
-                  if (targetPropId && !targetPropId.startsWith('mock-')) {
-                    const { data: realAudit } = await supabase
-                      .from('auditorias')
-                      .select('id')
-                      .eq('propriedade_id', targetPropId)
-                      .order('created_at', { ascending: false })
-                      .limit(1)
-                      .maybeSingle();
-                    if (realAudit?.id) {
-                      console.log(`[SYNC ENGINE] Reconciliado ID sintético '${payload.auditoria_id}' -> '${realAudit.id}' para mutação #${mutation.id}`);
-                      payload.auditoria_id = realAudit.id;
-                      await db.outbox_mutations.update(mutation.id, { payload });
-                    }
-                  }
-                } catch (reconErr) {
-                  console.warn('[SYNC ENGINE] Aviso ao tentar reconciliar auditoria sintética:', reconErr);
-                }
-              }
-            }
-
-            let responseError: any = null;
-
-            if (mutation.action === 'upsert') {
-              const opts = mutation.on_conflict ? { onConflict: mutation.on_conflict } : undefined;
-              const { error } = await supabase
-                .from(mutation.table)
-                .upsert(payload, opts);
-              responseError = error;
-            } else if (mutation.action === 'insert') {
-              const { error } = await supabase
-                .from(mutation.table)
-                .insert(payload);
-              responseError = error;
-            } else if (mutation.action === 'update') {
-              let query = supabase.from(mutation.table).update(payload);
-              if (mutation.match_key) {
-                Object.entries(mutation.match_key).forEach(([k, v]) => {
-                  query = query.eq(k, v);
-                });
-              } else if (payload.id) {
-                query = query.eq('id', payload.id);
-              }
-              const { error } = await query;
-              responseError = error;
-            } else if (mutation.action === 'delete') {
-              let query = supabase.from(mutation.table).delete();
-              if (mutation.match_key) {
-                Object.entries(mutation.match_key).forEach(([k, v]) => {
-                  query = query.eq(k, v);
-                });
-              } else if (payload.id) {
-                query = query.eq('id', payload.id);
-              }
-              const { error } = await query;
-              responseError = error;
-            }
-
-            console.log('5. Resposta Postgres:', { dbData: payload, dbError: responseError });
-
-            if (!responseError) {
-              // SUCESSO! Remove atomicamente da fila
-              await removeMutation(mutation.id);
-
-              // CORREÇÃO 1: TWO-PHASE COMMIT (2PC - FASE 2)
-              // Somente após o Postgres confirmar com sucesso (200 OK), purga os arquivos binários do Dexie!
-              if (mutation.file_ids && mutation.file_ids.length > 0) {
-                for (const fid of mutation.file_ids) {
-                  await removeFile(fid);
-                  console.log('6. [2PC - Fase 2] Ponto de deleção do Dexie atingido com segurança para ID:', fid, '(após confirmação no Postgres)');
-                }
-              }
-
-              if (mutation.table === 'respostas_auditoria' && payload.auditoria_id && payload.pergunta_id) {
-                try {
-                  const cached = await db.cached_respostas.get([payload.auditoria_id, payload.pergunta_id]);
-                  if (cached) {
-                    await db.cached_respostas.put({
-                      ...cached,
-                      evidencia_url: payload.evidencia_url,
-                      updated_at: payload.updated_at || new Date().toISOString(),
-                      evidencia_uploaded_at: payload.evidencia_url ? (cached.evidencia_uploaded_at || payload.updated_at || new Date().toISOString()) : null,
-                      data_envio: payload.evidencia_url ? (cached.data_envio || payload.updated_at || new Date().toISOString()) : null
-                    });
-                  }
-                } catch (cErr) {
-                  console.warn('[SYNC ENGINE] Aviso ao sincronizar cached_respostas após sucesso:', cErr);
-                }
-              }
-
-              drainedCount++;
-              await this.notify();
-              this._consecutiveNetworkErrors = 0;
-              console.log('[SYNC ENGINE] Mutação gravada com sucesso no Postgres!');
-              console.groupEnd();
-              continue; // AVANÇA PARA O PRÓXIMO ITEM!
-            }
-
-            console.error('[SYNC ENGINE] Erro retornado pela API do Supabase:', responseError);
-
-            // Verificar se o erro é 401 / Token Expirado
-            const isAuthError = responseError && (
-              responseError.status === 401 ||
-              responseError.statusCode === '401' ||
-              responseError.code === 'PGRST301' ||
-              responseError.message?.toLowerCase().includes('jwt') ||
-              responseError.message?.toLowerCase().includes('token')
-            );
-
-            if (isAuthError) {
-              console.warn('[SYNC ENGINE] Erro de autenticação retornado pela API. Tentando renovação silenciosa...');
-              try {
-                const { data: refData, error: refErr } = await supabase.auth.refreshSession();
-                if (!refErr && refData?.session) {
-                  let retryError: any = null;
-                  if (mutation.action === 'upsert') {
-                    const opts = mutation.on_conflict ? { onConflict: mutation.on_conflict } : undefined;
-                    const res = await supabase.from(mutation.table).upsert(payload, opts);
-                    retryError = res.error;
-                  } else if (mutation.action === 'insert') {
-                    const res = await supabase.from(mutation.table).insert(payload);
-                    retryError = res.error;
-                  } else if (mutation.action === 'update') {
-                    let query = supabase.from(mutation.table).update(payload);
-                    if (mutation.match_key) {
-                      Object.entries(mutation.match_key).forEach(([k, v]) => {
-                        query = query.eq(k, v);
-                      });
-                    } else if (payload.id) {
-                      query = query.eq('id', payload.id);
-                    }
-                    const res = await query;
-                    retryError = res.error;
-                  } else if (mutation.action === 'delete') {
-                    let query = supabase.from(mutation.table).delete();
-                    if (mutation.match_key) {
-                      Object.entries(mutation.match_key).forEach(([k, v]) => {
-                        query = query.eq(k, v);
-                      });
-                    } else if (payload.id) {
-                      query = query.eq('id', payload.id);
-                    }
-                    const res = await query;
-                    retryError = res.error;
-                  }
-
-                  if (!retryError) {
-                    await removeMutation(mutation.id);
-
-                    // CORREÇÃO 1: TWO-PHASE COMMIT (2PC - FASE 2 após refresh)
-                    if (mutation.file_ids && mutation.file_ids.length > 0) {
-                      for (const fid of mutation.file_ids) {
-                        await removeFile(fid);
-                        console.log('6. [2PC - Fase 2] Ponto de deleção do Dexie atingido com segurança para ID (após refresh):', fid);
-                      }
-                    }
-                    drainedCount++;
-                    await this.notify();
-                    this._consecutiveNetworkErrors = 0;
-                    console.log('[SYNC ENGINE] Mutação gravada com sucesso após renovação de sessão!');
-                    console.groupEnd();
-                    continue;
-                  }
-                  responseError = retryError;
-                }
-              } catch (e) {
-                console.warn('[SYNC ENGINE] Falha na tentativa de refresh durante mutação:', e);
-              }
-
-              if (!this.isUserAuthenticated()) {
-                console.warn('[SYNC ENGINE] Sessão definitivamente expirada e usuário não ativo. Pausando envio.');
-                this._progress = {
-                  phase: 'auth_required',
-                  totalItems,
-                  completedItems: drainedCount,
-                  progressPercent: currentPercent,
-                  errorMessage: 'Faça login novamente para transmitir os dados de campo salvos no aparelho.'
-                };
-                this.notify();
-                console.groupEnd();
-                break;
-              }
-            }
-
-            // Classificar se o erro é FALHA FÍSICA DE REDE
-            const isPhysicalNetworkError =
-              responseError.message?.includes('Failed to fetch') ||
-              responseError.message?.includes('NetworkError') ||
-              responseError.message?.includes('network connection lost') ||
-              responseError.code === 'PGRST000';
-
-            if (isPhysicalNetworkError) {
-              hadPhysicalNetworkFailure = true;
-              this._consecutiveNetworkErrors++;
-              const nextAttempts = (mutation.attempts || 0) + 1;
-              const backoffSec = this.calculateBackoffSeconds(nextAttempts);
-              const nextRetry = new Date(Date.now() + backoffSec * 1000).toISOString();
-              await markMutationRetry(
-                mutation.id,
-                nextAttempts,
-                nextRetry,
-                'network_timeout',
-                responseError.message || 'Conexão física interrompida'
-              );
-              errorCount++;
-              console.groupEnd();
-              break; // Pausa para aguardar restabelecimento de rede
-            } else {
-              // ERRO DE NEGÓCIO, CONSTRAINT, RLS OU FOREIGN KEY (ex.: 23503, 400, 403, etc.)
-              // REGRA DE OURO: Isso NÃO é falta de internet! Isola na Dead-Letter Queue e AVANÇA!
-              console.warn('[SYNC ENGINE] Erro permanente de validação/schema/RLS. Movendo para Dead-Letter Queue:', responseError);
-              await markMutationDeadLetter(
-                mutation.id,
-                responseError.message || JSON.stringify(responseError),
-                responseError.code
-              );
-              errorCount++;
-              console.groupEnd();
-              continue; // FIM DO HEAD-OF-LINE BLOCKING: processa os itens seguintes!
-            }
-          } catch (mErr: any) {
-            console.error('[SYNC ENGINE] Exceção na mutação:', mErr);
-            const isPhysicalNet = mErr.name === 'AbortError' ||
-              mErr.message?.includes('Failed to fetch') ||
-              mErr.message?.includes('NetworkError') ||
-              !navigator.onLine;
-
-            if (isPhysicalNet) {
-              hadPhysicalNetworkFailure = true;
-              this._consecutiveNetworkErrors++;
-              const nextAttempts = (mutation.attempts || 0) + 1;
-              const backoffSec = this.calculateBackoffSeconds(nextAttempts);
-              const nextRetry = new Date(Date.now() + backoffSec * 1000).toISOString();
-              await markMutationRetry(
-                mutation.id,
-                nextAttempts,
-                nextRetry,
-                'network_timeout',
-                mErr.message
-              );
-              errorCount++;
-              console.groupEnd();
-              break;
-            } else {
-              await markMutationDeadLetter(mutation.id, mErr.message || 'Erro inesperado na execução', 'EXCEPTION');
-              errorCount++;
-              console.groupEnd();
-              continue; // AVANÇA PARA O PRÓXIMO!
-            }
-          }
-        }
+      // PASSO C: Processar Mutações Filhas no Postgres (respostas_auditoria, pendencias, etc.)
+      const shouldAttemptMutations = !hadAuthFailure && (!hadPhysicalNetworkFailure || (typeof navigator !== 'undefined' && navigator.onLine));
+      if (shouldAttemptMutations && childMutations.length > 0) {
+        await processMutationsList(childMutations, fileUrlMap);
       }
 
       this._lastSyncTime = new Date();
@@ -1872,7 +2094,17 @@ class SyncEngine {
       this._syncStartTime = 0;
       const counts = await getPendingCounts();
 
-      if (counts.total === 0) {
+      if (hadAuthFailure) {
+        this._progress = {
+          phase: 'auth_required',
+          totalItems,
+          completedItems: drainedCount,
+          progressPercent: totalItems > 0 ? Math.round((drainedCount / totalItems) * 100) : 0,
+          errorMessage: 'Sessão expirada. Faça login novamente para transmitir os dados de campo salvos no aparelho.',
+          deadLetterCount: counts.deadLetter
+        };
+        this.notify();
+      } else if (counts.total === 0) {
         // TUDO ATUALIZADO NO BANCO DE DADOS (0 PENDÊNCIAS)
         this._connectionState = 'ONLINE';
         this._isOnline = true;
@@ -1960,8 +2192,8 @@ class SyncEngine {
         window.dispatchEvent(new CustomEvent('ms:outbox-changed'));
       }
 
-      // Se novos itens entraram enquanto esta sincronização estava rodando, dispara novo ciclo imediatamente
-      if (this._hasPendingResync && (typeof navigator === 'undefined' || navigator.onLine)) {
+      // Se novos itens entraram enquanto esta sincronização estava rodando, dispara novo ciclo imediatamente (exceto se bloqueado por auth)
+      if (!hadAuthFailure && this._hasPendingResync && (typeof navigator === 'undefined' || navigator.onLine)) {
         this._hasPendingResync = false;
         setTimeout(() => {
           this.syncNow(true);

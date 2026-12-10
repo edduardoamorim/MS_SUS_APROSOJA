@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   FileCheck2, 
   Search, 
@@ -26,10 +27,12 @@ import RevisaoAuditoria from '../../components/auditoria/RevisaoAuditoria';
 import AuditDetailModal from '../../components/auditoria/AuditDetailModal';
 import Modal from '../../components/ui/Modal';
 import ConfirmDelete from '../../components/ui/ConfirmDelete';
+import PageHeader from '../../components/ui/PageHeader';
 import ModalErrorBoundary from '../../components/ui/ModalErrorBoundary';
 import { useToast } from '../../context/ToastContext';
 
 export default function GestorAuditorias() {
+  const navigate = useNavigate();
   const { success, error } = useToast();
   const [loading, setLoading] = useState(true);
   const [auditorias, setAuditorias] = useState<any[]>([]);
@@ -406,12 +409,21 @@ export default function GestorAuditorias() {
 
       if (propId) {
         try {
-          await supabase.from('pendencias').insert([{
+          const ajustePayload: any = {
             propriedade_id: propId,
-            titulo: `[AJUSTE GESTOR] Revisão solicitada na etapa ${etapaRef}: ${motivoReprovacao}`,
-            severidade: 'Alta',
-            status: 'Pendente'
-          }]);
+            titulo: `[AJUSTE GESTOR] Revisão solicitada na etapa ${etapaRef}`,
+            descricao: motivoReprovacao,
+            motivo_rejeicao: motivoReprovacao,
+            status: 'Pendente',
+            updated_at: new Date().toISOString()
+          };
+          if (target?.tecnico_responsavel_id) {
+            ajustePayload.tecnico_responsavel_id = target.tecnico_responsavel_id;
+          }
+          const { error: pendErr } = await supabase
+            .from('pendencias')
+            .upsert([ajustePayload], { onConflict: 'propriedade_id,titulo' });
+          if (pendErr) console.warn('Aviso ao registrar ajuste do gestor:', pendErr);
         } catch (pendErr) {
           console.warn('Aviso ao inserir pendência de ajuste do gestor:', pendErr);
         }
@@ -430,18 +442,12 @@ export default function GestorAuditorias() {
     setRevisaoAuditoria(null);
   };
 
-  const getTecnicoName = (id?: string | null, prop?: any) => {
+  const getTecnicoName = (id?: string | null, _prop?: any) => {
     if (id) {
       const tech = technicians.find(t => t.id === id);
       if (tech) return tech.nome;
     }
-    const nameOrMun = `${prop?.nome_fazenda || ''} ${prop?.municipio || ''}`.toLowerCase();
-    if (nameOrMun.includes('chapad') || nameOrMun.includes('rio verde')) {
-      return 'Alexandre Santos Soares';
-    } else if (nameOrMun.includes('campanár') || nameOrMun.includes('santa virg') || nameOrMun.includes('maracaju')) {
-      return 'Patrícia Vilela Soares';
-    }
-    return 'Técnico Vistoriador MS';
+    return 'Sem técnico atribuído';
   };
 
   const getFazendaName = (audit: any) => {
@@ -484,28 +490,21 @@ export default function GestorAuditorias() {
 
   return (
     <div className="space-y-6 animate-fade-in-up">
-      {/* Cabeçalho */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-200/80 pb-6">
-        <div>
-          <div className="inline-flex items-center gap-2 bg-[#1B7547]/10 text-[#1B7547] px-3 py-1 rounded-full text-xs font-extrabold uppercase tracking-wider mb-2">
-            <FileCheck2 className="w-3.5 h-3.5" />
-            <span>Fluxo de Homologação RTRS</span>
-          </div>
-          <h1 className="text-3xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
-            Gestão de Auditorias & Etapas RTRS
-          </h1>
-          <p className="text-slate-500 mt-1 text-sm">
-            Gerencie o fluxo de certificação dividido nas 3 etapas oficiais: Prospecção, Auditoria Prévia e Auditoria Oficial.
-          </p>
-        </div>
-        <button 
-          onClick={handleOpenCreate}
-          className="group relative flex items-center gap-2 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white px-5 py-3 rounded-2xl font-extrabold text-xs transition-all duration-300 shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-105 active:scale-95 cursor-pointer overflow-hidden"
-        >
-          <Calendar className="w-4 h-4 transition-transform group-hover:scale-110 duration-300" />
-          <span>Novo Agendamento ({activeEtapaTab})</span>
-        </button>
-      </div>
+      <PageHeader
+        badgeText="Fluxo de Homologação RTRS"
+        badgeIcon={<FileCheck2 className="w-3.5 h-3.5" />}
+        title="Gestão de Auditorias & Etapas RTRS"
+        subtitle="Gerencie o fluxo de certificação dividido nas 3 etapas oficiais: Prospecção, Auditoria Prévia e Auditoria Oficial."
+        actions={
+          <button
+            onClick={handleOpenCreate}
+            className="group relative flex items-center gap-2 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white px-5 py-3 rounded-2xl font-extrabold text-xs transition-all duration-300 shadow-md shadow-[#1B7547]/20 hover:shadow-xl hover:scale-105 active:scale-95 cursor-pointer overflow-hidden"
+          >
+            <Calendar className="w-4 h-4 transition-transform group-hover:scale-110 duration-300" />
+            <span>Novo Agendamento ({activeEtapaTab})</span>
+          </button>
+        }
+      />
 
       {/* BANNER DE DELIBERAÇÕES PENDENTES DO GESTOR */}
       {pendingAudits.length > 0 && (
@@ -1120,12 +1119,23 @@ export default function GestorAuditorias() {
           isOpen={!!selectedAuditForModal}
           onClose={() => setSelectedAuditForModal(null)}
           auditoria={selectedAuditForModal}
-          onStartVisita={() => {
-            setSelectedAuditForModal(null);
-          }}
+          onDeliberar={
+            selectedAuditForModal.status === 'Aguardando Aprovação'
+              ? (aud) => {
+                  const p = Array.isArray(aud.propriedades) ? aud.propriedades[0] : aud.propriedades;
+                  setRevisaoAuditoria({
+                    id: aud.id,
+                    nome: p?.nome_fazenda || 'Propriedade',
+                    propId: aud.propriedade_id || p?.id,
+                    etapa: aud.etapa,
+                    status: aud.status
+                  });
+                }
+              : undefined
+          }
           onOpenPendencias={() => {
             setSelectedAuditForModal(null);
-            window.location.href = '/app/gestor/propriedades';
+            navigate('/app/gestor/propriedades');
           }}
         />
       )}

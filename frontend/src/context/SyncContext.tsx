@@ -1,6 +1,6 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { syncEngine, type SyncProgressInfo, type ConnectionState } from '../services/syncEngine';
-import { purgeCorruptedQueue } from '../lib/offlineDb';
+import { purgeCorruptedQueue, resetAuthFailedQueueItems } from '../lib/offlineDb';
 import { useAuth } from './AuthContext';
 
 interface SyncContextType {
@@ -39,11 +39,33 @@ export const useSync = () => useContext(SyncContext);
 
 export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, session } = useAuth();
+  const lastAccessTokenRef = useRef<string | null>(null);
 
   useEffect(() => {
     syncEngine.setAuthContext(user, session);
-    if (user) {
+
+    const accessToken = session?.access_token || null;
+    if (!accessToken) {
+      lastAccessTokenRef.current = null;
+      return;
+    }
+
+    if (accessToken !== lastAccessTokenRef.current) {
+      lastAccessTokenRef.current = accessToken;
       syncEngine.clearAuthError();
+
+      const timer = setTimeout(async () => {
+        try {
+          await resetAuthFailedQueueItems();
+          if (typeof navigator === 'undefined' || navigator.onLine) {
+            await syncEngine.syncNow(true);
+          }
+        } catch (err) {
+          console.warn('[SyncContext] Aviso ao reabilitar fila após login:', err);
+        }
+      }, 800);
+
+      return () => clearTimeout(timer);
     }
   }, [user, session]);
 

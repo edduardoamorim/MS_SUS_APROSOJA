@@ -1,4 +1,6 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { supabase } from './lib/supabase';
 
 import { AuthProvider } from './context/AuthContext';
 import ProtectedRoute from './components/security/ProtectedRoute';
@@ -29,12 +31,47 @@ import ProfileSettings from './pages/profile/ProfileSettings';
 import { ToastProvider } from './context/ToastContext';
 import { SyncProvider } from './context/SyncContext';
 
+function PasswordRecoveryRedirector() {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const searchParams = new URLSearchParams(location.search);
+
+    const isRecoveryLink =
+      hashParams.get('type') === 'recovery' ||
+      searchParams.get('type') === 'recovery' ||
+      hashParams.get('error_code') === 'otp_expired' ||
+      searchParams.get('error_code') === 'otp_expired';
+
+    if (isRecoveryLink && location.pathname !== '/redefinir-senha') {
+      navigate(`/redefinir-senha${location.search}${location.hash}`, { replace: true });
+    }
+  }, [location.pathname, location.search, location.hash, navigate]);
+
+  useEffect(() => {
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event: string) => {
+      if (event === 'PASSWORD_RECOVERY' && window.location.pathname !== '/redefinir-senha') {
+        navigate('/redefinir-senha', { replace: true });
+      }
+    });
+
+    return () => subscription.unsubscribe();
+  }, [navigate]);
+
+  return null;
+}
+
 function App() {
   return (
     <ToastProvider>
       <AuthProvider>
         <SyncProvider>
         <BrowserRouter>
+          <PasswordRecoveryRedirector />
           <Routes>
             {/* Rotas Abertas / Públicas */}
             <Route element={<PublicLayout />}>

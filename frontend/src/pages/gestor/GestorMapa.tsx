@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   Map as MapIcon, 
   Search, 
@@ -19,22 +20,8 @@ import { supabase } from '../../lib/supabase';
 import MapView from '../../components/map/MapView';
 import AuditDetailModal from '../../components/auditoria/AuditDetailModal';
 import type { FeatureCollection } from 'geojson';
-
-function formatMunicipioName(val?: string | null): string {
-  if (!val) return 'Mato Grosso do Sul';
-  const clean = val.trim();
-  if (!clean || clean.toLowerCase() === 'geral' || clean.toLowerCase() === 'n/a') {
-    return 'Mato Grosso do Sul';
-  }
-  return clean
-    .toLowerCase()
-    .split(' ')
-    .map(word => {
-      if (['de', 'do', 'da', 'dos', 'das', 'e'].includes(word)) return word;
-      return word.charAt(0).toUpperCase() + word.slice(1);
-    })
-    .join(' ');
-}
+import { resolveMunicipioFromCarOrName, formatMunicipioClean } from '../../lib/geoUtils';
+import { resolveFarmEtapa } from '../../lib/etapaUtils';
 
 const PALETTE = [
   '#059669', '#2563eb', '#7c3aed', '#d97706', '#dc2626',
@@ -52,6 +39,7 @@ function getTechnicianColor(name: string, index: number): string {
 }
 
 export default function GestorMapa() {
+  const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
   
   // Filtros Avançados
@@ -214,34 +202,17 @@ export default function GestorMapa() {
             };
           }
 
-          // Resolução de Município
-          let resolvedMunicipio = p.municipio;
-          const isGeneric = (val?: string | null) => !val || val.trim() === '' || val.toLowerCase().includes('geral');
-
-          if (isGeneric(resolvedMunicipio)) {
-            const nameLower = (p.nome_fazenda || '').toLowerCase();
-            if (nameLower.includes('chapad')) resolvedMunicipio = 'Chapadão do Sul';
-            else if (nameLower.includes('campanar')) resolvedMunicipio = 'Maracaju';
-            else if (nameLower.includes('rio verde')) resolvedMunicipio = 'Água Clara';
-            else if (nameLower.includes('santa virg')) resolvedMunicipio = 'Ponta Porã';
-            else if (nameLower.includes('caceres') || nameLower.includes('cáceres')) resolvedMunicipio = 'Corumbá';
-            else resolvedMunicipio = 'Mato Grosso do Sul';
-          }
-
-          const finalMunicipio = formatMunicipioName(resolvedMunicipio);
+          // Resolução de Município e Etapa pelos utilitários canônicos
+          const finalMunicipio = formatMunicipioClean(
+            resolveMunicipioFromCarOrName(p.codigo_car, p.nome_fazenda, p.municipio)
+          );
           if (finalMunicipio && finalMunicipio !== 'Mato Grosso do Sul') {
             munSet.add(finalMunicipio);
           }
 
           const featureColor = tecId ? getTechnicianColor(tecName, index) : '#94a3b8';
           const origemCalculada = p.codigo_car ? 'CAR' : p.codigo_sigef ? 'SIGEF' : 'Manual';
-
-          let e = p.etapa || latestAudit?.etapa;
-          if (!e) {
-            if (auditStatus === 'Autoavaliação') e = 'Auditoria Prévia';
-            else if (['Visita de Campo', 'Em Análise', 'Certificada', 'Acompanhamento'].includes(auditStatus)) e = 'Auditoria Oficial';
-            else e = 'Prospecção';
-          }
+          const e = resolveFarmEtapa(p.id, p.etapa, latestAudit?.etapa);
 
           return {
             type: 'Feature' as const,
@@ -640,13 +611,9 @@ export default function GestorMapa() {
           isOpen={!!selectedAuditForDetail}
           onClose={() => setSelectedAuditForDetail(null)}
           auditoria={selectedAuditForDetail}
-          onStartVisita={() => {
-            setSelectedAuditForDetail(null);
-            window.location.href = '/app/gestor/auditorias';
-          }}
           onOpenPendencias={() => {
             setSelectedAuditForDetail(null);
-            window.location.href = '/app/gestor/propriedades';
+            navigate('/app/gestor/propriedades');
           }}
         />
       )}

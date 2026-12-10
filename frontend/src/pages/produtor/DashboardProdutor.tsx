@@ -1,5 +1,4 @@
 import { useState, useEffect, useMemo } from 'react';
-import { createPortal } from 'react-dom';
 import {
   MapPin,
   Plus,
@@ -13,11 +12,8 @@ import {
   Image as ImageIcon,
   FolderOpen,
   FileText,
-  Trash2,
   X,
   Eye,
-  Download,
-  ExternalLink,
   Compass,
   Building2,
   ShieldCheck,
@@ -32,7 +28,11 @@ import {
   ChevronUp,
   ArrowRight
 } from 'lucide-react';
-import PanoramaScoreRTRS, { type PanoramaCriterioItem } from '../../components/auditoria/PanoramaScoreRTRS';
+import ExportarPdfButton from '../../components/ui/ExportarPdfButton';
+import EvidencePreviewModal from '../../components/ui/EvidencePreviewModal';
+import DocumentsExplorer from '../../components/documentos/DocumentsExplorer';
+import AuditUnifiedInspectionModal from '../../components/auditoria/AuditUnifiedInspectionModal';
+import { PendenciaStatusBadge } from '../../components/pendencias/PendenciasManagerModal';
 import MapView from '../../components/map/MapView';
 import type { FeatureCollection } from 'geojson';
 import QuestionarioRTRS from '../../components/auditoria/QuestionarioRTRS';
@@ -71,6 +71,8 @@ interface FarmAuditMetrics {
   aplicaveis: number;
   scoreRtrs: number | null;
   isSubmittedByTech: boolean;
+  hasTechAssigned: boolean;
+  isLockedForProducerEdit: boolean;
 }
 
 // Extrai o número do Princípio RTRS (1 a 5) a partir do título ou descrição da pendência
@@ -81,6 +83,11 @@ function extractPrincipioFromPendency(titulo?: string, descricao?: string): numb
   const princMatch = combined.match(/Princ[ií]pio\s*([1-5])/i);
   if (princMatch) return Number(princMatch[1]);
   return null;
+}
+
+function isInternalManagerAdjustment(titulo?: string | null): boolean {
+  const upper = String(titulo || '').toUpperCase();
+  return upper.includes('[AJUSTE GESTOR]') || upper.includes('[REPROVAÇÃO GESTOR]');
 }
 
 export default function DashboardProdutor() {
@@ -119,8 +126,6 @@ export default function DashboardProdutor() {
   const [farmsData, setFarmsData] = useState<FeatureCollection>({ type: 'FeatureCollection', features: [] });
   const [selectedFarmId, setSelectedFarmId] = useState<string | null>(null);
   const [panoramaModalFarm, setPanoramaModalFarm] = useState<any>(null);
-  const [panoramaCriteriosList, setPanoramaCriteriosList] = useState<PanoramaCriterioItem[]>([]);
-  const [loadingPanorama, setLoadingPanorama] = useState(false);
   const [farmMetricsMap, setFarmMetricsMap] = useState<Record<string, FarmAuditMetrics>>({});
 
   // Estados de IA (Nível 1: Por Pendência | Nível 2: Plano Geral da Fazenda)
@@ -149,24 +154,13 @@ export default function DashboardProdutor() {
   // Estados de Documentação e Evidências
   const [documentos, setDocumentos] = useState<any[]>([]);
   const [loadingDocs, setLoadingDocs] = useState(false);
-  const [deleteDocConfirmId, setDeleteDocConfirmId] = useState<string | null>(null);
-  const [showUploadDocModal, setShowUploadDocModal] = useState(false);
-  const [uploadingDocFile, setUploadingDocFile] = useState(false);
   const [fotoAmpliada, setFotoAmpliada] = useState<string | null>(null);
   const [pdfAmpliado, setPdfAmpliado] = useState<string | null>(null);
-  const [docFormData, setDocFormData] = useState({
-    nome: '',
-    categoria: 'CAR',
-    propriedade_id: '',
-    arquivo_url: ''
-  });
-
-  const sampleEvidenceSVG = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600"><rect width="800" height="600" fill="%230f172a"/><rect x="40" y="40" width="720" height="520" rx="16" fill="%231e293b" stroke="%23334155" stroke-width="2"/><circle cx="400" cy="240" r="80" fill="%2310b981" opacity="0.2"/><path d="M400 180 L440 220 L420 220 L420 280 L380 280 L380 220 L360 220 Z" fill="%2310b981"/><text x="400" y="360" font-family="sans-serif" font-size="24" font-weight="bold" fill="%23f8fafc" text-anchor="middle">Evidência de Campo RTRS</text><text x="400" y="400" font-family="sans-serif" font-size="16" fill="%2394a3b8" text-anchor="middle">Comprovante de Conformidade Ambiental e Social</text><rect x="250" y="450" width="300" height="44" rx="22" fill="%2310b981"/><text x="400" y="478" font-family="sans-serif" font-size="14" font-weight="bold" fill="%23ffffff" text-anchor="middle">Documento Verificado ✓</text></svg>`;
 
   const handleOpenEvidencia = (url?: string | null) => {
     const cleanUrl = cleanEvidenceUrl(url);
     if (!cleanUrl) {
-      setFotoAmpliada(sampleEvidenceSVG);
+      warning('Este registro não possui arquivo de evidência anexado.');
       return;
     }
 
@@ -243,59 +237,10 @@ export default function DashboardProdutor() {
     }
   };
 
-  const handleOpenPanorama = async (farmId: string) => {
+  const handleOpenPanorama = (farmId: string) => {
     const farm = properties.find(p => p.id === farmId);
     if (!farm) return;
     setPanoramaModalFarm(farm);
-    setLoadingPanorama(true);
-
-    try {
-      const { data: audits } = await supabase
-        .from('auditorias')
-        .select('id, etapa')
-        .eq('propriedade_id', farmId)
-        .order('created_at', { ascending: false });
-
-      const { data: questions } = await supabase
-        .from('perguntas_rtrs')
-        .select('*')
-        .eq('ativo', true)
-        .order('ordem', { ascending: true });
-
-      let resps: any[] = [];
-      if (audits && audits.length > 0) {
-        const auditIds = audits.map((a: any) => a.id);
-        const { data: respsData } = await supabase
-          .from('respostas_auditoria')
-          .select('*')
-          .in('auditoria_id', auditIds);
-        if (respsData) resps = respsData;
-      }
-
-      const respsMap = new Map<string, any>();
-      resps.forEach((r: any) => respsMap.set(r.pergunta_id, r));
-
-      const items: PanoramaCriterioItem[] = (questions || []).map((q: any) => {
-        const r = respsMap.get(q.id);
-        return {
-          id: q.id,
-          secao: q.secao,
-          criterio: q.numero_criterio,
-          enunciado: q.enunciado || q.criterio,
-          conforme: r?.conforme,
-          nao_se_aplica: r?.nao_se_aplica,
-          observacao: r?.observacoes,
-          evidencia: r?.evidencia_url,
-          ponderacao: q.ponderacao
-        };
-      });
-
-      setPanoramaCriteriosList(items);
-    } catch (err) {
-      console.error('Erro ao carregar panorama da fazenda:', err);
-    } finally {
-      setLoadingPanorama(false);
-    }
   };
 
   const handleConfirmLocationFromModal = async (loc: LocationResult) => {
@@ -316,7 +261,7 @@ export default function DashboardProdutor() {
         area_soja_ha: newFarmAreaHa ? parseFloat(newFarmAreaHa) : null,
         etapa: 'Prospecção',
         nome_produtor: user.user_metadata?.full_name || producerName || 'Produtor Rural',
-        codigo_car: `MS-SEDE-${Math.floor(100000 + Math.random() * 900000)}`,
+        codigo_car: null,
         origem_cadastro: 'Mapa',
         geom: loc.geom,
         created_at: nowIso,
@@ -435,18 +380,20 @@ export default function DashboardProdutor() {
       }
 
       if (pendsRes.data) {
-        pendsRes.data.forEach((p: any) => {
-          mergedList.push({
-            id: p.id,
-            nome: p.titulo,
-            categoria: 'Regularização',
-            propriedade_id: p.propriedade_id,
-            arquivo_url: p.evidencia_url,
-            origem: `Resolução de Pendência (${p.status})`,
-            data: p.created_at,
-            podeDeletar: false
+        pendsRes.data
+          .filter((p: any) => !isInternalManagerAdjustment(p.titulo))
+          .forEach((p: any) => {
+            mergedList.push({
+              id: p.id,
+              nome: p.titulo,
+              categoria: 'Regularização',
+              propriedade_id: p.propriedade_id,
+              arquivo_url: p.evidencia_url,
+              origem: `Resolução de Pendência (${p.status})`,
+              data: p.created_at,
+              podeDeletar: false
+            });
           });
-        });
       }
 
       setDocumentos(mergedList);
@@ -457,90 +404,75 @@ export default function DashboardProdutor() {
     }
   };
 
-  const handleUploadDocFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploadingDocFile(true);
+  const handleUploadExplorerDocument = async ({
+    nome,
+    categoria,
+    propriedade_id,
+    file,
+  }: {
+    nome: string;
+    categoria: string;
+    propriedade_id: string;
+    file: File;
+  }) => {
     try {
       const rawExt = (file.name.split('.').pop() || 'pdf').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const fileExt = rawExt === 'jpeg' ? 'jpg' : (rawExt || 'pdf');
-      const fileName = `doc-${Date.now()}.${fileExt}`;
-      const filePath = `${fileName}`;
-      const mimeType = file.type && file.type !== 'text/plain'
-        ? file.type
-        : (fileExt === 'png' ? 'image/png' : fileExt === 'pdf' ? 'application/pdf' : fileExt === 'webp' ? 'image/webp' : 'image/jpeg');
+      const fileExt = rawExt === 'jpeg' ? 'jpg' : rawExt || 'pdf';
+      const filePath = `doc_produtor_${propriedade_id}_${Date.now()}.${fileExt}`;
+      const mimeType =
+        file.type && file.type !== 'text/plain'
+          ? file.type
+          : fileExt === 'png'
+          ? 'image/png'
+          : fileExt === 'pdf'
+          ? 'application/pdf'
+          : fileExt === 'webp'
+          ? 'image/webp'
+          : 'image/jpeg';
 
-      let urlToUse = '';
-
+      let urlToSave = '';
       const { error: upErr } = await supabase.storage
         .from('evidencias')
         .upload(filePath, file, { cacheControl: '3600', upsert: true, contentType: mimeType });
 
       if (!upErr) {
         const { data: { publicUrl } } = supabase.storage.from('evidencias').getPublicUrl(filePath);
-        urlToUse = publicUrl;
+        urlToSave = publicUrl;
       } else {
         const { error: secErr } = await supabase.storage
           .from('documentos-e-midias')
           .upload(filePath, file, { cacheControl: '3600', upsert: true, contentType: mimeType });
         if (!secErr) {
           const { data: { publicUrl } } = supabase.storage.from('documentos-e-midias').getPublicUrl(filePath);
-          urlToUse = publicUrl;
+          urlToSave = publicUrl;
         }
       }
 
-      if (urlToUse) {
-        setDocFormData(prev => ({ ...prev, arquivo_url: urlToUse }));
-        success('Arquivo carregado com sucesso!');
-      } else {
-        error('Falha ao carregar arquivo na nuvem. Tente novamente.');
+      if (!urlToSave) {
+        error('Falha ao enviar arquivo para o armazenamento. Tente novamente.');
+        throw new Error('Upload failed');
       }
-    } catch (err: any) {
-      console.error('Erro ao carregar arquivo de documento:', err);
-      error('Erro ao processar arquivo.');
-    } finally {
-      setUploadingDocFile(false);
-      e.target.value = '';
-    }
-  };
 
-  const handleSaveDoc = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!docFormData.propriedade_id || !docFormData.nome || !docFormData.arquivo_url) {
-      warning('Preencha todos os campos e anexe o arquivo!');
-      return;
-    }
-
-    try {
       const user = await resolveCurrentUser();
-      const payload = {
-        propriedade_id: docFormData.propriedade_id,
-        nome: docFormData.nome,
-        categoria: docFormData.categoria,
-        arquivo_url: docFormData.arquivo_url,
+      const { error: err } = await supabase.from('documentos_propriedade').insert([{
+        propriedade_id,
+        nome,
+        categoria,
+        arquivo_url: urlToSave,
         criado_por: user?.id || null
-      };
-
-      const { error: err } = await supabase.from('documentos_propriedade').insert([payload]);
+      }]);
       if (err) throw err;
 
       success('Documento arquivado com sucesso!');
-      setShowUploadDocModal(false);
-      setDocFormData({ nome: '', categoria: 'CAR', propriedade_id: '', arquivo_url: '' });
       fetchDocuments();
     } catch (err: any) {
       console.error('Erro ao arquivar documento:', err);
-      error('Erro ao arquivar: ' + err.message);
+      error('Erro ao arquivar: ' + (err?.message || 'Erro desconhecido'));
+      throw err;
     }
   };
 
-  const handleDeleteDoc = async (id: string) => {
-    setDeleteDocConfirmId(id);
-  };
-
-  const executeDeleteDoc = async () => {
-    const id = deleteDocConfirmId;
-    if (!id) return;
+  const handleDeleteExplorerDocument = async (id: string) => {
     try {
       const { error: err } = await supabase.from('documentos_propriedade').delete().eq('id', id);
       if (err) throw err;
@@ -549,8 +481,6 @@ export default function DashboardProdutor() {
     } catch (err: any) {
       console.error('Erro ao deletar documento:', err);
       error('Erro ao deletar: ' + err.message);
-    } finally {
-      setDeleteDocConfirmId(null);
     }
   };
 
@@ -600,7 +530,7 @@ export default function DashboardProdutor() {
         } catch (e) {}
       }
 
-      const isCompletedLocally = localStorage.getItem('ms_onboarding_completed') === 'true' || (user?.id && !!localStorage.getItem(`ms_onboarding_${user.id}`));
+      const isCompletedLocally = Boolean(user?.id && localStorage.getItem(`ms_onboarding_${user.id}`));
       const isCompletedMetadata = !!user?.user_metadata?.onboarding_concluido;
 
       if (!isCompletedLocally && !isCompletedMetadata) {
@@ -612,7 +542,6 @@ export default function DashboardProdutor() {
             .maybeSingle();
 
           if (profData && (profData as any).onboarding_concluido) {
-            localStorage.setItem('ms_onboarding_completed', 'true');
             if ((profData as any).onboarding_respostas) setOnboardingAnswers((profData as any).onboarding_respostas);
             if (Array.isArray((profData as any).onboarding_alertas)) setOnboardingAlerts((profData as any).onboarding_alertas);
             if (user?.id) localStorage.setItem(`ms_onboarding_${user.id}`, JSON.stringify({ answers: (profData as any).onboarding_respostas, alerts: (profData as any).onboarding_alertas, completedAt: new Date().toISOString() }));
@@ -643,30 +572,19 @@ export default function DashboardProdutor() {
         }
       }
 
-      let queryFilter = `produtor_id.eq.${user.id}`;
-      if (producerProfileId && producerProfileId !== user.id) {
-        queryFilter += `,produtor_id.eq.${producerProfileId}`;
-      }
-      if (resolvedName && resolvedName !== 'Produtor Rural' && !resolvedName.includes('@')) {
-        queryFilter += `,nome_produtor.ilike.${resolvedName.replace(/,/g, '')}`;
-      }
+      const allowedProducerIds = Array.from(
+        new Set([user.id, producerProfileId].filter((id): id is string => Boolean(id)))
+      );
 
       const { data: props, error: propsError } = await supabase
         .from('propriedades')
         .select('*')
-        .or(queryFilter)
+        .in('produtor_id', allowedProducerIds)
         .order('created_at', { ascending: false });
 
       if (propsError) throw propsError;
 
       const safeProps = props || [];
-      // Auto-reconciliar produtor_id caso alguma fazenda tenha sido encontrada apenas pelo nome_produtor
-      for (const fp of safeProps) {
-        if (!fp.produtor_id && producerProfileId) {
-          fp.produtor_id = producerProfileId;
-          supabase.from('propriedades').update({ produtor_id: producerProfileId }).eq('id', fp.id).then(() => {});
-        }
-      }
       setProperties(safeProps);
 
       // Selecionar automaticamente a primeira fazenda ativa se nenhuma estiver selecionada
@@ -702,7 +620,7 @@ export default function DashboardProdutor() {
         ]);
 
         if (!pendsRes.error && pendsRes.data) {
-          pends = pendsRes.data;
+          pends = pendsRes.data.filter((p: any) => !isInternalManagerAdjustment(p.titulo));
         }
 
         const allAudits = auditsRes.data || [];
@@ -748,11 +666,25 @@ export default function DashboardProdutor() {
           const aplicaveis = conformes + naoConformes;
           const scoreRtrs = aplicaveis > 0 ? Math.round((conformes / aplicaveis) * 100) : null;
 
-          const statusAuditoria = latestAudit?.status || 'Autoavaliação';
+          const rawStatus = latestAudit?.status || 'Autoavaliação';
+          const statusAuditoria = rawStatus === 'Concluída' && !latestAudit?.tecnico_responsavel_id
+            ? 'Autoavaliação'
+            : rawStatus;
           const isSubmittedByTech =
             statusAuditoria === 'Aguardando Aprovação' ||
             statusAuditoria === 'Certificada' ||
             statusAuditoria === 'Em Análise';
+          const hasTechAssigned = Boolean(latestAudit?.tecnico_responsavel_id);
+          const isLockedForProducerEdit =
+            hasTechAssigned ||
+            [
+              'Visita de Campo',
+              'Em Andamento',
+              'Acompanhamento',
+              'Aguardando Aprovação',
+              'Em Análise',
+              'Certificada'
+            ].includes(statusAuditoria);
 
           const etapaResolved = resolveFarmEtapa(
             p.id,
@@ -774,7 +706,9 @@ export default function DashboardProdutor() {
             naoSeAplica,
             aplicaveis,
             scoreRtrs,
-            isSubmittedByTech
+            isSubmittedByTech,
+            hasTechAssigned,
+            isLockedForProducerEdit
           };
         });
 
@@ -920,9 +854,39 @@ export default function DashboardProdutor() {
 
       const validProducerId = await ensureProducerProfile(user);
       const nowIso = new Date().toISOString();
+
+      let resolvedMunicipio: string | null = null;
+      try {
+        if (codeFarmData.origem === 'CAR' && codeFarmData.codigo_car) {
+          const { data: carInfo } = await supabase
+            .from('imoveis_car')
+            .select('municipio')
+            .eq('cod_imovel', codeFarmData.codigo_car)
+            .limit(1)
+            .maybeSingle();
+          if (carInfo?.municipio) resolvedMunicipio = carInfo.municipio;
+        } else if (codeFarmData.origem === 'SIGEF' && codeFarmData.codigo_sigef) {
+          const { data: sigefInfo } = await supabase
+            .from('imoveis_sigef')
+            .select('municipio_')
+            .eq('parcela_co', codeFarmData.codigo_sigef)
+            .limit(1)
+            .maybeSingle();
+          if (sigefInfo?.municipio_) resolvedMunicipio = sigefInfo.municipio_;
+        }
+      } catch {}
+
+      if (!resolvedMunicipio) {
+        const fallbackMun = resolveMunicipioFromCarOrName(codeFarmData.codigo_car, codeFarmData.nome_fazenda, null);
+        if (fallbackMun && !fallbackMun.toLowerCase().includes('não informado')) {
+          resolvedMunicipio = fallbackMun;
+        }
+      }
+
       const newProp = {
         produtor_id: validProducerId,
         nome_fazenda: codeFarmData.nome_fazenda,
+        municipio: resolvedMunicipio,
         etapa: 'Prospecção',
         nome_produtor: user.user_metadata?.full_name || producerName || 'Produtor',
         area_soja_ha: codeFarmData.area_soja_ha ? parseFloat(codeFarmData.area_soja_ha) : null,
@@ -1471,46 +1435,60 @@ export default function DashboardProdutor() {
                     <>Parabéns! Sua propriedade está <strong>Certificada no Padrão RTRS</strong>. Mantenha a documentação vigente atualizada.</>
                   ) : activeFarmOpenPendenciasCount > 0 ? (
                     <>Próximo passo: Você possui <strong>{activeFarmOpenPendenciasCount} pendência(s) aberta(s)</strong> nesta fazenda. Envie as evidências com ajuda da IA para aprovação.</>
-                  ) : activeFarmMetrics?.statusAuditoria === 'Aguardando Aprovação' ? (
+                  ) : activeFarmMetrics?.statusAuditoria === 'Aguardando Aprovação' || activeFarmMetrics?.statusAuditoria === 'Em Análise' ? (
                     <>Vistoria técnica 100% preenchida! Sua auditoria está <strong>Aguardando Deliberação Final do Gestor</strong>.</>
+                  ) : activeFarmMetrics?.isLockedForProducerEdit ? (
+                    <>Vistoria técnica em andamento com <strong>{activeFarmMetrics.tecnicoNome}</strong> ({activeFarmMetrics.respondidos}/115 critérios avaliados). Acompanhe o Panorama RTRS em tempo real.</>
                   ) : (
                     <>Próximo passo: Avance no preenchimento da <strong>Autoavaliação RTRS</strong> ({activeFarmMetrics?.respondidos || 0}/115 critérios) para preparar a vistoria técnica.</>
                   )}
                 </span>
               </div>
 
-              {activeFarmOpenPendenciasCount > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPendFilterFarmId(activeFarm.id);
-                    setPendFilterStatus('Pendente');
-                    setActiveTab('pendencias');
-                  }}
-                  className="px-3.5 py-1.5 bg-[#1B7547] hover:bg-[#15613a] text-white text-xs font-extrabold rounded-lg transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-                >
-                  <span>Regularizar Pendências</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              ) : !activeFarmMetrics?.isSubmittedByTech ? (
-                <button
-                  type="button"
-                  onClick={() => setShowQuestionario(activeFarm.id)}
-                  className="px-3.5 py-1.5 bg-[#1B7547] hover:bg-[#15613a] text-white text-xs font-extrabold rounded-lg transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-                >
-                  <span>Abrir Autoavaliação</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => handleOpenPanorama(activeFarm.id)}
-                  className="px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold rounded-lg transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-                >
-                  <span>Ver Panorama RTRS</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {activeFarmOpenPendenciasCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendFilterFarmId(activeFarm.id);
+                      setPendFilterStatus('Pendente');
+                      setActiveTab('pendencias');
+                    }}
+                    className="px-3.5 py-1.5 bg-[#1B7547] hover:bg-[#15613a] text-white text-xs font-extrabold rounded-lg transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <span>Regularizar Pendências</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                ) : !activeFarmMetrics?.isLockedForProducerEdit ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowQuestionario(activeFarm.id)}
+                    className="px-3.5 py-1.5 bg-[#1B7547] hover:bg-[#15613a] text-white text-xs font-extrabold rounded-lg transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <span>Abrir Autoavaliação</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenPanorama(activeFarm.id)}
+                    className="px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold rounded-lg transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <span>Acompanhar Panorama da Vistoria</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {activeFarmMetrics?.isLockedForProducerEdit && (
+                  <ExportarPdfButton
+                    auditoriaId={activeFarmMetrics.auditoriaId}
+                    propriedadeId={activeFarm.id}
+                    propriedadeNome={activeFarm.nome_fazenda}
+                    status={activeFarmMetrics.statusAuditoria}
+                    variant="primary"
+                  />
+                )}
+              </div>
             </div>
           </div>
 
@@ -1731,15 +1709,33 @@ export default function DashboardProdutor() {
                           </div>
                         </div>
 
-                        {/* Botões de Ação com Regra de Negócio: Autoavaliação vs. Vistoria Oficial Submetida */}
+                        {/* Botões de Ação com Regra de Negócio: Autoavaliação vs. Vistoria Técnica em Curso / Submetida */}
                         <div className="flex flex-col gap-2">
-                          {metrics?.isSubmittedByTech ? (
+                          {metrics?.isLockedForProducerEdit ? (
                             <>
-                              <div className="px-2.5 py-1.5 bg-amber-50/90 border border-amber-200 rounded-lg flex items-center gap-1.5 text-[10px] font-bold text-amber-900">
-                                <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                                <span>Vistoria Oficial Submetida ({metrics.statusAuditoria})</span>
+                              <div
+                                className={`px-2.5 py-1.5 border rounded-lg flex items-center gap-1.5 text-[10px] font-bold ${
+                                  metrics.statusAuditoria === 'Certificada'
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                    : metrics.isSubmittedByTech
+                                    ? 'bg-amber-50/90 border-amber-200 text-amber-900'
+                                    : 'bg-blue-50/90 border-blue-200 text-blue-900'
+                                }`}
+                              >
+                                {metrics.statusAuditoria === 'Certificada' ? (
+                                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                                ) : (
+                                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                                )}
+                                <span>
+                                  {metrics.statusAuditoria === 'Certificada'
+                                    ? 'Propriedade Certificada RTRS'
+                                    : metrics.isSubmittedByTech
+                                    ? `Vistoria Oficial Submetida (${metrics.statusAuditoria})`
+                                    : `Vistoria Técnica em Curso (${metrics.statusAuditoria})`}
+                                </span>
                               </div>
-                              <div className="flex gap-2">
+                              <div className="flex flex-wrap gap-2">
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -1747,10 +1743,20 @@ export default function DashboardProdutor() {
                                     setPendFilterFarmId(farmId);
                                     setActiveTab('pendencias');
                                   }}
-                                  className="flex-1 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[11px] font-bold transition-all shadow-xs cursor-pointer text-center"
+                                  className="flex-1 py-1.5 px-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[11px] font-bold transition-all shadow-xs cursor-pointer text-center"
                                 >
-                                  Regularizar Pendências ({openPendsCount})
+                                  Pendências ({openPendsCount})
                                 </button>
+                                <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                                  <ExportarPdfButton
+                                    auditoriaId={metrics.auditoriaId}
+                                    propriedadeId={farmId}
+                                    propriedadeNome={feature.properties?.name || 'Fazenda'}
+                                    status={metrics.statusAuditoria}
+                                    variant="outline"
+                                    className="py-1.5 px-2.5 text-[11px] rounded-lg"
+                                  />
+                                </div>
                               </div>
                             </>
                           ) : (
@@ -1788,7 +1794,7 @@ export default function DashboardProdutor() {
                             className="w-full py-1.5 bg-gradient-to-r from-[#1B7547] to-[#15613a] hover:from-[#15613a] hover:to-[#0B3B23] text-white rounded-lg text-[11px] font-extrabold transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer text-center"
                           >
                             <Award className="w-3.5 h-3.5 text-[#C59B27]" />
-                            <span>Ver Panorama & Score RTRS</span>
+                            <span>{metrics?.isLockedForProducerEdit ? 'Acompanhar Panorama da Vistoria' : 'Ver Panorama & Score RTRS'}</span>
                           </button>
                         </div>
                       </div>
@@ -2126,17 +2132,7 @@ export default function DashboardProdutor() {
                                 <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
                                   <div className="space-y-1.5 flex-1">
                                     <div className="flex flex-wrap items-center gap-2">
-                                      <span
-                                        className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full uppercase tracking-wider border ${
-                                          pend.status === 'Pendente'
-                                            ? 'bg-amber-100/70 text-amber-800 border-amber-200'
-                                            : pend.status === 'Em Análise'
-                                            ? 'bg-indigo-100/70 text-indigo-800 border-indigo-200'
-                                            : 'bg-emerald-100/70 text-emerald-800 border-emerald-200'
-                                        }`}
-                                      >
-                                        {pend.status}
-                                      </span>
+                                      <PendenciaStatusBadge status={pend.status} />
 
                                       {principioNum && (
                                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
@@ -2184,14 +2180,18 @@ export default function DashboardProdutor() {
 
                                   {/* Botões de Ação da Pendência */}
                                   <div className="flex sm:flex-row md:flex-col gap-2 shrink-0 md:w-48">
-                                    {pend.status === 'Pendente' && (
+                                    {(pend.status === 'Pendente' || pend.status === 'Em Análise') && (
                                       <button
                                         type="button"
                                         onClick={() => handleOpenResolutionModal(pend)}
-                                        className="flex-1 py-2 px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-xl transition-all shadow-xs cursor-pointer flex items-center justify-center gap-1.5"
+                                        className={`flex-1 py-2 px-3.5 font-extrabold text-xs rounded-xl transition-all shadow-xs cursor-pointer flex items-center justify-center gap-1.5 ${
+                                          pend.status === 'Em Análise'
+                                            ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                                            : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                        }`}
                                       >
                                         <CheckCircle2 className="w-4 h-4" />
-                                        <span>Resolver Pendência</span>
+                                        <span>{pend.status === 'Em Análise' ? 'Atualizar Comprovante' : 'Resolver Pendência'}</span>
                                       </button>
                                     )}
 
@@ -2348,439 +2348,34 @@ export default function DashboardProdutor() {
         </div>
       )}
 
-      {/* ABA 3: DOCUMENTAÇÃO & EVIDÊNCIAS */}
+      {/* ABA 3: DOCUMENTAÇÃO & EVIDÊNCIAS UNIFICADA */}
       {activeTab === 'documentacao' && (
-        <div className="space-y-6 animate-fade-in-up max-w-6xl mx-auto">
-          <div className="bg-card p-4 sm:p-6 rounded-2xl border border-slate-100 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.05)] flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-            <div>
-              <h2 className="text-xl sm:text-2xl font-bold text-foreground flex items-center gap-2">
-                <FolderOpen className="w-6 h-6 text-emerald-600 shrink-0" />
-                <span>Documentação Vigente da Propriedade</span>
-              </h2>
-              <p className="text-muted-foreground text-xs sm:text-sm mt-1">
-                Documentos e comprovantes de conformidade organizados por Princípios RTRS e categoria. Exibindo apenas a última versão vigente de cada critério.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (properties.length === 0) {
-                  warning('Você precisa ter pelo menos uma propriedade cadastrada para anexar documentos.');
-                  return;
-                }
-                setDocFormData(prev => ({ ...prev, propriedade_id: activeFarm?.id || properties[0].id }));
-                setShowUploadDocModal(true);
-              }}
-              className="w-full md:w-auto min-h-[44px] flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition-all shadow-sm cursor-pointer shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Anexar Novo Documento</span>
-            </button>
-          </div>
-
-          {loadingDocs ? (
-            <div className="flex justify-center items-center py-16">
-              <Loader2 className="w-8 h-8 animate-spin text-emerald-600" />
-            </div>
-          ) : (
-            <div className="space-y-6">
-              {/* SEÇÃO 1: DOCUMENTOS GERAIS DA FAZENDA */}
-              <div className="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-100 pb-3 gap-2">
-                  <h3 className="text-sm sm:text-base font-extrabold text-slate-900 flex items-center gap-2">
-                    <FileText className="w-5 h-5 text-emerald-700 shrink-0" />
-                    <span>Documentos Gerais da Fazenda (Últimas Versões)</span>
-                  </h3>
-                  <span className="text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1 rounded-full w-fit">
-                    CAR, LAU, EPI e Laudos
-                  </span>
-                </div>
-
-                {(() => {
-                  const genMap = new Map<string, any>();
-                  documentos
-                    .filter(d => ['CAR', 'LAU', 'EPI', 'Contrato', 'Outros', 'Armazenamento Geral'].includes(d.categoria) || d.origem === 'Armazenamento Geral')
-                    .forEach(d => {
-                      const key = `${d.propriedade_id}_${d.categoria}_${d.nome}`;
-                      const existing = genMap.get(key);
-                      if (!existing || new Date(d.data).getTime() > new Date(existing.data).getTime()) {
-                        genMap.set(key, d);
-                      }
-                    });
-                  const latestGenDocs = Array.from(genMap.values());
-
-                  if (latestGenDocs.length === 0) {
-                    return (
-                      <div className="py-6 text-center text-slate-400 text-xs font-medium">
-                        Nenhum documento geral anexado ainda. Clique em "Anexar Novo Documento" para registrar CAR, LAU ou EPI.
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <>
-                      <div className="block md:hidden space-y-3">
-                        {latestGenDocs.map((doc) => (
-                          <div key={`mob-gen-${doc.id}`} className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                                {doc.categoria}
-                              </span>
-                              <span className="text-[10px] text-slate-400 font-bold">
-                                {new Date(doc.data).toLocaleDateString('pt-BR')}
-                              </span>
-                            </div>
-
-                            <div>
-                              <h4 className="text-xs font-bold text-slate-900">{doc.nome}</h4>
-                              <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 px-1.5 py-0.5 rounded mt-1 inline-block">✓ Versão Vigente</span>
-                            </div>
-
-                            <div className="flex flex-col gap-2 pt-2 border-t border-slate-200/60">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEvidencia(doc.arquivo_url)}
-                                className="w-full min-h-[44px] text-xs text-emerald-700 bg-white border border-emerald-300 hover:bg-emerald-50 rounded-xl font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
-                              >
-                                <Eye className="w-4 h-4 text-emerald-600" />
-                                <span>Ver Arquivo / Documento</span>
-                              </button>
-
-                              {doc.podeDeletar && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteDoc(doc.id)}
-                                  className="w-full min-h-[40px] text-xs text-red-600 bg-red-50/50 hover:bg-red-100 border border-red-200 rounded-xl font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  <span>Excluir Documento</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="hidden md:block overflow-x-auto">
-                        <table className="w-full text-left text-xs border-collapse">
-                          <thead className="bg-slate-50 border-b border-border text-slate-600 font-extrabold uppercase tracking-wider text-[11px]">
-                            <tr>
-                              <th className="px-4 py-3">Documento</th>
-                              <th className="px-4 py-3">Categoria</th>
-                              <th className="px-4 py-3">Data</th>
-                              <th className="px-4 py-3">Status</th>
-                              <th className="px-4 py-3 text-right">Ações</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-border bg-white">
-                            {latestGenDocs.map((doc) => (
-                              <tr key={`desk-gen-${doc.id}`} className="hover:bg-slate-50/50 transition-colors">
-                                <td className="px-4 py-3 font-bold text-slate-900">{doc.nome}</td>
-                                <td className="px-4 py-3">
-                                  <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                                    {doc.categoria}
-                                  </span>
-                                </td>
-                                <td className="px-4 py-3 text-slate-500 font-medium">{new Date(doc.data).toLocaleDateString('pt-BR')}</td>
-                                <td className="px-4 py-3">
-                                  <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                                    ✓ Versão Vigente
-                                  </span>
-                                </td>
-                                <td className="px-4 py-3 text-right">
-                                  <div className="flex items-center justify-end gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleOpenEvidencia(doc.arquivo_url)}
-                                      className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-lg text-xs font-bold transition-all shadow-2xs flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <Eye className="w-3.5 h-3.5 text-emerald-600" />
-                                      <span>Ver Arquivo</span>
-                                    </button>
-                                    {doc.podeDeletar && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeleteDoc(doc.id)}
-                                        className="p-1.5 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
-                                        title="Excluir"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </>
-                  );
-                })()}
-              </div>
-
-              {/* SEÇÃO 2: EVIDÊNCIAS ORGANIZADAS PELOS 5 PRINCÍPIOS RTRS */}
-              <div className="space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                  <h3 className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2">
-                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                    <span>Evidências Organizadas por Princípios RTRS</span>
-                  </h3>
-                  <span className="text-xs text-slate-500 font-bold">Apenas a última versão de cada critério</span>
-                </div>
-
-                {[
-                  { num: 1, nome: 'Princípio 1: Cumprimento da Legislação e Boas Práticas Empresariais' },
-                  { num: 2, nome: 'Princípio 2: Condições de Trabalho Fisiológicas e Humanas' },
-                  { num: 3, nome: 'Princípio 3: Relações Comunitárias e Sociais' },
-                  { num: 4, nome: 'Princípio 4: Meio Ambiente e Biodiversidade' },
-                  { num: 5, nome: 'Princípio 5: Boas Práticas Agrícolas e Produção' }
-                ].map((principio) => {
-                  const mapCrit = new Map<string, any>();
-
-                  documentos.forEach(doc => {
-                    const pExtracted = extractPrincipioFromPendency(doc.nome, '');
-                    const matchesPrincipio =
-                      doc.nome.includes(`Princípio ${principio.num}`) ||
-                      pExtracted === principio.num ||
-                      (principio.num === 1 && doc.categoria === 'Checklist RTRS' && !doc.nome.includes('Princípio') && !pExtracted);
-
-                    if (matchesPrincipio) {
-                      const key = doc.nome;
-                      const existing = mapCrit.get(key);
-                      if (!existing || new Date(doc.data).getTime() > new Date(existing.data).getTime()) {
-                        mapCrit.set(key, doc);
-                      }
-                    }
-                  });
-
-                  const principioDocs = Array.from(mapCrit.values());
-
-                  return (
-                    <div key={principio.num} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-                      <div className="bg-slate-50 px-4 sm:px-6 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <span className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-2">
-                          <span className="w-5 h-5 rounded-full bg-emerald-700 text-white flex items-center justify-center text-[10px] shrink-0">
-                            {principio.num}
-                          </span>
-                          <span className="truncate">{principio.nome}</span>
-                        </span>
-                        <span className="text-xs font-bold text-slate-500 bg-white px-2.5 py-0.5 rounded-full border border-slate-200 w-fit shrink-0">
-                          {principioDocs.length} critério(s) com evidência
-                        </span>
-                      </div>
-
-                      <div className="p-4">
-                        {principioDocs.length === 0 ? (
-                          <div className="py-4 text-center text-slate-400 text-xs font-medium">
-                            Nenhuma evidência anexada para os critérios deste princípio ainda.
-                          </div>
-                        ) : (
-                          <>
-                            <div className="block md:hidden space-y-3">
-                              {principioDocs.map((doc) => (
-                                <div key={`mob-p-${doc.id}`} className="p-3.5 bg-slate-50/70 rounded-xl border border-slate-200 space-y-2.5">
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <span className="text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded border border-emerald-200">
-                                      Última Versão
-                                    </span>
-                                    <span className="text-[10px] text-slate-400 font-medium">
-                                      {new Date(doc.data).toLocaleDateString('pt-BR')}
-                                    </span>
-                                  </div>
-                                  <div>
-                                    <h4 className="text-xs font-bold text-slate-900">{doc.nome}</h4>
-                                    <p className="text-[11px] text-slate-500">{doc.origem}</p>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenEvidencia(doc.arquivo_url)}
-                                    className="w-full min-h-[44px] bg-white border border-emerald-300 hover:bg-emerald-50 text-emerald-800 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                                  >
-                                    <Eye className="w-4 h-4 text-emerald-600" />
-                                    <span>Ver Evidência Anexada</span>
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-
-                            <div className="hidden md:block overflow-x-auto">
-                              <table className="w-full text-left text-xs border-collapse">
-                                <thead className="bg-slate-50 border-b border-border text-slate-600 font-extrabold uppercase tracking-wider text-[11px]">
-                                  <tr>
-                                    <th className="px-4 py-3">Critério RTRS</th>
-                                    <th className="px-4 py-3">Origem</th>
-                                    <th className="px-4 py-3">Data</th>
-                                    <th className="px-4 py-3">Status</th>
-                                    <th className="px-4 py-3 text-right">Ação</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-border bg-white">
-                                  {principioDocs.map((doc) => (
-                                    <tr key={`desk-p-${doc.id}`} className="hover:bg-slate-50/50 transition-colors">
-                                      <td className="px-4 py-3 font-bold text-slate-900">{doc.nome}</td>
-                                      <td className="px-4 py-3 text-slate-500 font-medium">{doc.origem}</td>
-                                      <td className="px-4 py-3 text-slate-500 font-medium">{new Date(doc.data).toLocaleDateString('pt-BR')}</td>
-                                      <td className="px-4 py-3">
-                                        <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded border border-emerald-200">
-                                          Última Versão
-                                        </span>
-                                      </td>
-                                      <td className="px-4 py-3 text-right">
-                                        <button
-                                          type="button"
-                                          onClick={() => handleOpenEvidencia(doc.arquivo_url)}
-                                          className="px-3.5 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-50 text-emerald-800 rounded-lg text-xs font-bold transition-all shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
-                                        >
-                                          <Eye className="w-3.5 h-3.5 text-emerald-600" />
-                                          <span>Ver Evidência</span>
-                                        </button>
-                                      </td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Modal para upload de documentos gerais */}
-          {showUploadDocModal && createPortal(
-            <div className="fixed inset-0 z-50 bg-gray-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden animate-zoom-in">
-                <div className="bg-gradient-to-r from-emerald-800 to-emerald-700 text-white px-6 py-4 flex justify-between items-center">
-                  <h3 className="font-bold text-lg">Arquivar Documento</h3>
-                  <button onClick={() => setShowUploadDocModal(false)} className="p-1.5 bg-white/10 rounded-full hover:bg-emerald-600/50">
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <form onSubmit={handleSaveDoc} className="p-6 space-y-4">
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-gray-600 uppercase">Propriedade Vinculada</label>
-                    <select
-                      value={docFormData.propriedade_id}
-                      onChange={(e) => setDocFormData(prev => ({ ...prev, propriedade_id: e.target.value }))}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 text-sm focus:border-transparent text-foreground"
-                      required
-                    >
-                      {properties.map(p => (
-                        <option key={p.id} value={p.id}>{p.nome_fazenda}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-gray-600 uppercase">Nome do Documento</label>
-                    <input
-                      type="text"
-                      placeholder="Ex: CAR - Fazenda Boa Vista"
-                      value={docFormData.nome}
-                      onChange={(e) => setDocFormData(prev => ({ ...prev, nome: e.target.value }))}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 text-sm focus:border-transparent text-foreground"
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-gray-600 uppercase">Categoria</label>
-                    <select
-                      value={docFormData.categoria}
-                      onChange={(e) => setDocFormData(prev => ({ ...prev, categoria: e.target.value }))}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 text-sm focus:border-transparent text-foreground"
-                    >
-                      <option value="CAR">Cadastro Ambiental Rural (CAR)</option>
-                      <option value="LAU">Licença Ambiental (LAU/LAS)</option>
-                      <option value="EPI">Comprovantes de EPI / Treinamentos</option>
-                      <option value="Contrato">Contratos de Trabalho / Sociais</option>
-                      <option value="Outros">Outros Documentos</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-2 pt-2">
-                    <label className="text-xs font-bold text-gray-600 uppercase block">Anexar Arquivo (PDF ou Imagem)</label>
-                    {!docFormData.arquivo_url ? (
-                      <div>
-                        <input
-                          type="file"
-                          id="new-doc-file"
-                          accept="image/*,application/pdf"
-                          className="hidden"
-                          onChange={handleUploadDocFile}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => document.getElementById('new-doc-file')?.click()}
-                          disabled={uploadingDocFile}
-                          className="w-full py-4 border-2 border-dashed border-emerald-300 bg-emerald-50/50 hover:bg-emerald-100 text-emerald-700 rounded-xl flex flex-col items-center justify-center gap-1 font-bold text-xs cursor-pointer transition-colors disabled:opacity-50"
-                        >
-                          {uploadingDocFile ? (
-                            <Loader2 className="w-5 h-5 animate-spin" />
-                          ) : (
-                            <>
-                              <Plus className="w-5 h-5" />
-                              <span>Selecionar PDF ou Imagem</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-3 bg-emerald-50/80 border border-emerald-200 rounded-xl p-3">
-                        <div className="bg-emerald-100 p-2 rounded-lg text-emerald-700">
-                          {docFormData.arquivo_url.toLowerCase().includes('.pdf') ? (
-                            <FileText className="w-5 h-5" />
-                          ) : (
-                            <ImageIcon className="w-5 h-5" />
-                          )}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs font-bold text-gray-900 truncate">Arquivo Anexado com Sucesso</p>
-                          <p className="text-[10px] text-emerald-600 font-medium">Sincronizado no Storage</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setDocFormData(prev => ({ ...prev, arquivo_url: '' }))}
-                          className="text-gray-400 hover:text-red-500"
-                        >
-                          <X className="w-4.5 h-4.5" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex justify-end gap-2 pt-4 border-t border-gray-100 mt-6">
-                    <button
-                      type="button"
-                      onClick={() => setShowUploadDocModal(false)}
-                      className="px-4 py-2 text-sm text-gray-500 bg-gray-50 hover:bg-gray-100 rounded-xl font-bold cursor-pointer"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={!docFormData.arquivo_url}
-                      className="px-4 py-2 text-sm text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl font-bold cursor-pointer"
-                    >
-                      Arquivar
-                    </button>
-                  </div>
-                </form>
-              </div>
-            </div>,
-            document.body
-          )}
+        <div className="max-w-6xl mx-auto">
+          <DocumentsExplorer
+            role="produtor"
+            badgeLabel="Documentação Vigente"
+            title="Documentação Vigente da Propriedade"
+            subtitle="Documentos e comprovantes de conformidade organizados por Princípios RTRS e categoria."
+            documentos={documentos.map((d) => ({
+              ...d,
+              fazendaNome:
+                d.fazendaNome ||
+                properties.find((p) => String(p.id) === String(d.propriedade_id))?.nome_fazenda ||
+                'Propriedade Rural',
+            }))}
+            propriedades={properties}
+            loading={loadingDocs}
+            initialSelectedPropId={activeFarm?.id || ''}
+            deduplicateLatestByCriterion={true}
+            uploadButtonLabel="Anexar Novo Documento"
+            onUploadDocument={handleUploadExplorerDocument}
+            onDeleteDocument={handleDeleteExplorerDocument}
+          />
         </div>
       )}
 
-      {/* Modal de Questionário RTRS (Autoavaliação) */}
-      {showQuestionario && (
+      {/* Modal de Questionário RTRS (Autoavaliação - bloqueado quando há vistoria técnica ativa) */}
+      {showQuestionario && !farmMetricsMap[showQuestionario.toString()]?.isLockedForProducerEdit && (
         <ModalErrorBoundary onClose={() => setShowQuestionario(null)}>
           <QuestionarioRTRS
             modo="autoavaliacao"
@@ -2789,70 +2384,20 @@ export default function DashboardProdutor() {
             onComplete={() => handleFinishAutoavaliacao()}
             propriedadeId={showQuestionario.toString()}
             auditoriaId={farmMetricsMap[showQuestionario.toString()]?.auditoriaId || undefined}
+            propriedadeData={properties.find(p => p.id === showQuestionario)}
+            auditoriaStatus={farmMetricsMap[showQuestionario.toString()]?.statusAuditoria}
           />
         </ModalErrorBoundary>
       )}
 
-      {/* Confirmação de Exclusão de Documento */}
-      <ConfirmAction
-        isOpen={!!deleteDocConfirmId}
-        onClose={() => setDeleteDocConfirmId(null)}
-        onConfirm={executeDeleteDoc}
-        title="Excluir Documento"
-        description="Deseja realmente remover este documento do armazenamento? Esta ação não poderá ser desfeita."
-        confirmText="Excluir"
-        actionType="danger"
+      {/* Visualizador Único de Mídia / PDF */}
+      <EvidencePreviewModal
+        url={fotoAmpliada || pdfAmpliado}
+        onClose={() => {
+          setFotoAmpliada(null);
+          setPdfAmpliado(null);
+        }}
       />
-
-      {/* Modal Lightbox de Foto Ampliada */}
-      {fotoAmpliada && (
-        <div className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-fadeIn transition-all" onClick={() => setFotoAmpliada(null)}>
-          <div className="relative max-w-4xl max-h-[90vh] flex flex-col items-center" onClick={e => e.stopPropagation()}>
-            <button type="button" onClick={() => setFotoAmpliada(null)} className="absolute -top-10 right-0 text-white bg-black/50 hover:bg-black/70 p-2 rounded-full transition-all cursor-pointer shadow-md">
-              <X className="w-6 h-6" />
-            </button>
-            <img src={fotoAmpliada} alt="Evidência Ampliada" className="max-w-full max-h-[85vh] rounded-xl shadow-2xl object-contain border border-slate-700/60 bg-slate-900/40" />
-            {fotoAmpliada.startsWith('http') && (
-              <a href={fotoAmpliada} target="_blank" rel="noreferrer" className="mt-3 text-xs text-emerald-300 underline font-bold hover:text-white flex items-center gap-1 bg-black/40 px-3 py-1 rounded-full border border-white/10">
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Abrir imagem original em nova guia</span>
-              </a>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Modal Viewer de PDF */}
-      {pdfAmpliado && (
-        <div className="fixed inset-0 z-[100] bg-black/70 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-fadeIn" onClick={() => setPdfAmpliado(null)}>
-          <div className="relative w-full max-w-5xl h-[88vh] flex flex-col bg-slate-900 rounded-2xl overflow-hidden border border-slate-700 shadow-2xl" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between px-6 py-3.5 bg-slate-800 border-b border-slate-700 text-white">
-              <div className="flex items-center gap-2">
-                <FileText className="w-5 h-5 text-emerald-400" />
-                <span className="font-bold text-sm">Visualizador de Documento PDF</span>
-              </div>
-              <div className="flex items-center gap-3">
-                <a
-                  href={pdfAmpliado}
-                  download="documento.pdf"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Baixar / Abrir PDF</span>
-                </a>
-                <button type="button" onClick={() => setPdfAmpliado(null)} className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer">
-                  <X className="w-6 h-6" />
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 w-full h-full bg-slate-950">
-              <iframe src={pdfAmpliado} className="w-full h-full border-none" title="Documento PDF" />
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Modal de Localização Interativa por Mapa Pop-up */}
       <LocationFinderModal
@@ -2862,42 +2407,28 @@ export default function DashboardProdutor() {
         initialFarmName={newFarmName}
       />
 
-      {/* Modal Executivo de Panorama & Pontuação RTRS da Fazenda */}
+      {/* Modal Unificado de Panorama & Auditoria RTRS */}
       {panoramaModalFarm && (
-        <Modal
+        <AuditUnifiedInspectionModal
           isOpen={true}
+          mode="inspecao"
           onClose={() => setPanoramaModalFarm(null)}
-          title=""
-          maxWidth="max-w-4xl"
-        >
-          <div className="p-1 sm:p-2">
-            {loadingPanorama ? (
-              <div className="flex flex-col items-center justify-center py-16 gap-3">
-                <Loader2 className="w-8 h-8 animate-spin text-[#1B7547]" />
-                <span className="text-xs font-bold text-slate-600">Calculando indicadores e conformidade RTRS...</span>
-              </div>
-            ) : (
-              <PanoramaScoreRTRS
-                propriedadeNome={panoramaModalFarm.nome_fazenda}
-                municipio={resolveMunicipioFromCarOrName(panoramaModalFarm.codigo_car, panoramaModalFarm.nome_fazenda, panoramaModalFarm.municipio)}
-                produtorNome={panoramaModalFarm.nome_produtor}
-                criterios={panoramaCriteriosList}
-                readOnly={true}
-                etapa={farmMetricsMap[panoramaModalFarm.id]?.etapa || resolveFarmEtapa(panoramaModalFarm.id, panoramaModalFarm.etapa, null)}
-                onClose={() => setPanoramaModalFarm(null)}
-                onBackToQuestions={
-                  farmMetricsMap[panoramaModalFarm.id]?.isSubmittedByTech
-                    ? undefined
-                    : () => {
-                        const fId = panoramaModalFarm.id;
-                        setPanoramaModalFarm(null);
-                        setShowQuestionario(fId);
-                      }
+          auditoriaId={farmMetricsMap[panoramaModalFarm.id]?.auditoriaId || undefined}
+          propriedadeId={panoramaModalFarm.id}
+          propriedadeNome={panoramaModalFarm.nome_fazenda}
+          statusAtual={farmMetricsMap[panoramaModalFarm.id]?.statusAuditoria}
+          etapaAtual={farmMetricsMap[panoramaModalFarm.id]?.etapa || resolveFarmEtapa(panoramaModalFarm.id, panoramaModalFarm.etapa, null)}
+          startVisitaLabel="Editar Autoavaliação"
+          onStartVisita={
+            farmMetricsMap[panoramaModalFarm.id]?.isLockedForProducerEdit
+              ? undefined
+              : () => {
+                  const fId = panoramaModalFarm.id;
+                  setPanoramaModalFarm(null);
+                  setShowQuestionario(fId);
                 }
-              />
-            )}
-          </div>
-        </Modal>
+          }
+        />
       )}
 
       {/* Modal de Onboarding / Revisão do Diagnóstico Inicial */}
