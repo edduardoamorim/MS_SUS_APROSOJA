@@ -2,6 +2,24 @@ import React, { useState, useEffect, useRef, createContext, useContext } from 'r
 import type { Session, User } from '@supabase/supabase-js';
 import { supabase, supabaseUrl } from '../lib/supabase';
 
+function withTimeout<T>(promise: PromiseLike<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`Timeout (${ms}ms) ao consultar ${label}`));
+    }, ms);
+    Promise.resolve(promise).then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 interface AuthContextType {
   session: Session | null;
   user: User | null;
@@ -98,6 +116,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const resolvedUserIdRef = useRef<string | null>(initialAuth.user?.id ?? null);
   const resolvedRoleRef = useRef<string | null>(initialAuth.role ?? null);
+  const roleRequestSeqRef = useRef(0);
 
   const updateResolvedRole = (userId: string | null, nextRole: string | null) => {
     resolvedUserIdRef.current = userId;
@@ -122,39 +141,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const loadUserRole = async (usr: User | null) => {
+  const loadUserRole = async (usr: User | null, requestSeq?: number) => {
+    const isStale = () => requestSeq !== undefined && requestSeq !== roleRequestSeqRef.current;
+
     if (!usr) {
-      updateResolvedRole(null, null);
+      if (!isStale()) updateResolvedRole(null, null);
       return;
     }
 
     const cachedRoleKey = `ms_cached_role_${usr.id}`;
     const localRole = localStorage.getItem(cachedRoleKey);
-    if (localRole) {
+    if (localRole && !isStale()) {
       updateResolvedRole(usr.id, localRole);
     }
 
     const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
     if (isOnline) {
       try {
-        let perfil: { id: string; role?: string | null; status?: string | null } | null = null;
-        const { data: byId } = await supabase
-          .from('perfis')
-          .select('id, role, status')
-          .eq('id', usr.id)
-          .maybeSingle();
+        const perfil = await withTimeout(
+          (async () => {
+            const { data: byId } = await supabase
+              .from('perfis')
+              .select('id, role, status')
+              .eq('id', usr.id)
+              .maybeSingle();
 
-        if (byId) {
-          perfil = byId;
-        } else if (usr.email) {
-          const cleanEmail = usr.email.trim().toLowerCase();
-          const { data: byEmail } = await supabase
-            .from('perfis')
-            .select('id, role, status')
-            .ilike('email', cleanEmail)
-            .maybeSingle();
-          if (byEmail) perfil = byEmail;
-        }
+            if (byId) return byId as { id: string; role?: string | null; status?: string | null };
+
+            if (usr.email) {
+              const cleanEmail = usr.email.trim().toLowerCase();
+              const { data: byEmail } = await supabase
+                .from('perfis')
+                .select('id, role, status')
+                .ilike('email', cleanEmail)
+                .maybeSingle();
+              if (byEmail) return byEmail as { id: string; role?: string | null; status?: string | null };
+            }
+            return null;
+          })(),
+          8000,
+          'perfis'
+        );
+
+        if (isStale()) return;
 
         if (perfil?.status === 'Inativo') {
           try {
@@ -169,7 +198,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           try {
             await supabase.auth.signOut();
           } catch {}
-          clearAuthState();
+          if (!isStale()) clearAuthState();
           return;
         }
 
@@ -182,6 +211,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.warn('Erro ao consultar perfil no Supabase, usando cache escopado:', e);
       }
     }
+
+    if (isStale()) return;
 
     const fallbackRole = localRole || usr.user_metadata?.role || 'produtor';
     updateResolvedRole(usr.id, fallbackRole);
@@ -211,55 +242,74 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     let isMounted = true;
 
-    supabase.auth.getSession().then(({ data: { session: currentSession } }: any) => {
-      if (!isMounted) return;
-      if (currentSession?.user) {
-        const alreadyResolved = hasResolvedRoleForUser(currentSession.user.id);
-        if (!alreadyResolved) {
-          setLoading(true);
-        }
-        setSession(currentSession);
-        setUser(currentSession.user);
-        loadUserRole(currentSession.user).finally(() => {
-          if (isMounted) setLoading(false);
-        });
-      } else {
-        clearAuthState();
-        setLoading(false);
-      }
-    }).catch((err: any) => {
-      console.warn('Erro ao obter sessão do Supabase:', err);
-      if (!isMounted) return;
-      clearAuthState();
-      setLoading(false);
-    });
+    const scheduleRoleLoad = (usr: User, showLoadingIfUnresolved: boolean) => {
+      let cached: string | null = null;
+      try {
+        cached = localStorage.getItem(`ms_cached_role_${usr.id}`);
+      } catch {}
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event: string, nextSession: any) => {
+      if (cached) {
+        updateResolvedRole(usr.id, cached);
+        setLoading(false);
+      } else if (!hasResolvedRoleForUser(usr.id) && showLoadingIfUnresolved) {
+        setLoading(true);
+      }
+
+      const seq = ++roleRequestSeqRef.current;
+      // Executa fora do lock interno (navigator.locks) do GoTrueClient para evitar deadlock no Supabase JS v2
+      window.setTimeout(() => {
+        if (!isMounted || seq !== roleRequestSeqRef.current) return;
+        loadUserRole(usr, seq).finally(() => {
+          if (isMounted && seq === roleRequestSeqRef.current) {
+            setLoading(false);
+          }
+        });
+      }, 0);
+    };
+
+    withTimeout<any>(supabase.auth.getSession(), 10000, 'getSession')
+      .then(({ data: { session: currentSession } }: any) => {
+        if (!isMounted) return;
+        if (currentSession?.user) {
+          setSession(currentSession);
+          setUser(currentSession.user);
+          scheduleRoleLoad(currentSession.user, true);
+        } else {
+          roleRequestSeqRef.current++;
+          clearAuthState();
+          setLoading(false);
+        }
+      })
+      .catch((err: any) => {
+        console.warn('Erro ao obter sessão do Supabase:', err);
+        if (!isMounted) return;
+        if (!initialAuth.user) {
+          clearAuthState();
+        }
+        setLoading(false);
+      });
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event: string, nextSession: any) => {
       if (!isMounted) return;
       if (nextSession?.user) {
-        const skipLoading =
-          event === 'INITIAL_SESSION' ||
-          event === 'TOKEN_REFRESHED' ||
-          hasResolvedRoleForUser(nextSession.user.id);
+        const showLoadingIfUnresolved =
+          event !== 'INITIAL_SESSION' &&
+          event !== 'TOKEN_REFRESHED' &&
+          !hasResolvedRoleForUser(nextSession.user.id);
 
-        if (!skipLoading) {
-          setLoading(true);
-        }
         setSession(nextSession);
         setUser(nextSession.user);
-        try {
-          await loadUserRole(nextSession.user);
-        } finally {
-          if (isMounted) setLoading(false);
-        }
+        scheduleRoleLoad(nextSession.user, showLoadingIfUnresolved);
       } else {
+        roleRequestSeqRef.current++;
         clearAuthState();
-        if (isMounted) setLoading(false);
+        setLoading(false);
       }
     });
 
     return () => {
       isMounted = false;
+      roleRequestSeqRef.current++;
       subscription.unsubscribe();
     };
   }, []);

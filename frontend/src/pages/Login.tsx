@@ -59,21 +59,28 @@ export default function Login() {
       }
 
       let perfil: { id: string; role?: string | null; status?: string | null } | null = null;
-      const { data: byId } = await supabase
-        .from('perfis')
-        .select('id, role, status')
-        .eq('id', data.user.id)
-        .maybeSingle();
+      try {
+        perfil = await Promise.race([
+          (async () => {
+            const { data: byId } = await supabase
+              .from('perfis')
+              .select('id, role, status')
+              .eq('id', data.user.id)
+              .maybeSingle();
 
-      if (byId) {
-        perfil = byId;
-      } else {
-        const { data: byEmail } = await supabase
-          .from('perfis')
-          .select('id, role, status')
-          .ilike('email', cleanEmail)
-          .maybeSingle();
-        if (byEmail) perfil = byEmail;
+            if (byId) return byId as { id: string; role?: string | null; status?: string | null };
+
+            const { data: byEmail } = await supabase
+              .from('perfis')
+              .select('id, role, status')
+              .ilike('email', cleanEmail)
+              .maybeSingle();
+            return (byEmail as { id: string; role?: string | null; status?: string | null }) || null;
+          })(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+        ]);
+      } catch (perfilErr) {
+        console.warn('Aviso ao consultar perfil no login:', perfilErr);
       }
 
       if (perfil?.status === 'Inativo') {
@@ -87,11 +94,14 @@ export default function Login() {
 
       if (resolvedRole === 'produtor') {
         try {
-          await supabase.rpc('reconciliar_perfil_produtor', {
-            p_auth_id: data.user.id,
-            p_email: cleanEmail,
-            p_role: 'produtor'
-          });
+          await Promise.race([
+            supabase.rpc('reconciliar_perfil_produtor', {
+              p_auth_id: data.user.id,
+              p_email: cleanEmail,
+              p_role: 'produtor'
+            }),
+            new Promise((resolve) => setTimeout(resolve, 5000)),
+          ]);
         } catch (recErr) {
           console.warn('Aviso ao reconciliar perfil do produtor no login:', recErr);
         }
