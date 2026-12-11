@@ -77,6 +77,8 @@ erDiagram
         boolean nao_se_aplica
         text observacoes
         text evidencia_url
+        jsonb evidencias
+        timestamptz evidencia_uploaded_at
     }
 
     PENDENCIAS {
@@ -110,6 +112,7 @@ erDiagram
 | Extensão | Versão | Schema | Finalidade |
 | :--- | :---: | :---: | :--- |
 | `postgis` | `3.3.7` | `public` | Armazenamento e consultas espaciais de polígonos (`SRID 4326`) |
+| `pg_trgm` | `1.6` | `public` | Índices GIN trigram (`gin_trgm_ops`) para buscas `ILIKE` rápidas em CAR/SIGEF (`052`) |
 | `pgcrypto` | `1.3` | `extensions` | Criptografia, geração de hashes e suporte a autenticação |
 | `uuid-ossp` | `1.1` | `extensions` | Geração de chaves primárias UUID |
 | `supabase_vault` | `0.3.1` | `vault` | Cofre gerenciado de segredos do Postgres |
@@ -150,7 +153,8 @@ Catálogo dos **115 critérios oficiais RTRS**.
 ### 3.5. `public.respostas_auditoria`
 Respostas e evidências de cada indicador avaliado em campo ou autoavaliação.
 - **PK:** `id (uuid)` | **Unique:** `(auditoria_id, pergunta_id)`
-- **Colunas:** `id`, `auditoria_id (uuid)`, `pergunta_id (uuid)`, `conforme (boolean)`, `nao_se_aplica (boolean)`, `observacoes (text)` *(atenção: sempre no **plural**)*, `evidencia_url (text)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+- **Colunas:** `id`, `auditoria_id (uuid)`, `pergunta_id (uuid)`, `conforme (boolean)`, `nao_se_aplica (boolean)`, `observacoes (text)` *(atenção: sempre no **plural**)*, `evidencia_url (text)`, `evidencias (jsonb NOT NULL DEFAULT '[]')` *(até 5 anexos por critério)*, `evidencia_uploaded_at (timestamptz)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
+- **Triggers ativos:** sincronização automática de `evidencia_uploaded_at` (`050`) e sincronização bidirecional entre `evidencia_url` e `evidencias` (`051`).
 
 ### 3.6. `public.pendencias`
 Apontamentos de não conformidades, ajustes solicitados pelo Gestor e comprovações de regularização enviadas pelo Produtor.
@@ -164,8 +168,8 @@ Documentos gerais anexados por propriedade (`CAR`, `LAU`, `EPI`, `Contrato`, `Ou
 - **Colunas:** `id`, `propriedade_id (uuid)`, `nome (varchar)`, `categoria (varchar)`, `arquivo_url (text)`, `criado_por (uuid)`, `created_at (timestamptz)`, `updated_at (timestamptz)`.
 
 ### 3.8. `public.imoveis_car` e `public.imoveis_sigef` (Bases Geoespaciais Auxiliares)
-- **`imoveis_car` (33 colunas, `rls = true`)**: malha fundiária SICAR/CAR de MS (`cod_imovel`, `codigosica`, `numerocar`, `municipio`, `uf`, `area_total_ha`, `area_ha`, `situacao_cadastral`, `geom`, entre outras), consultada ao digitar o código CAR no cadastro de propriedades.
-- **`imoveis_sigef` (16 colunas, `rls = true`)**: parcelas certificadas SIGEF/INCRA (`parcela_co`, `codigo_imo`, `municipio_`, `uf`, `area_area_`, `status`, `geom`, etc.).
+- **`imoveis_car` (33 colunas, ~84.922 registros / 316 MB, `rls = true`)**: malha fundiária SICAR/CAR de MS (`cod_imovel`, `codigosica`, `numerocar`, `municipio`, `uf`, `area_total_ha`, `area_ha`, `situacao_cadastral`, `geom`, entre outras), consultada ao digitar o código CAR no cadastro de propriedades. Possui **5 índices GIN `pg_trgm`** (`cod_imovel`, `codigosica`, `numerocar`, `nomeprop_1`, `nome_imovel`) além dos B-Tree e GiST (`052_optimize_gis_trgm_indexes.sql`).
+- **`imoveis_sigef` (16 colunas, ~84.298 registros / 111 MB, `rls = true`)**: parcelas certificadas SIGEF/INCRA (`parcela_co`, `codigo_imo`, `municipio_`, `uf`, `area_area_`, `status`, `geom`, etc.). Possui **3 índices GIN `pg_trgm`** (`parcela_co`, `codigo_imo`, `nome_area`) além dos B-Tree e GiST (`052`).
 - **`spatial_ref_sys`**: tabela interna do PostGIS (`rls = false`, catálogo SRID).
 
 ### 3.9. Diferença entre Migrations Locais e Supabase Cloud
@@ -190,15 +194,19 @@ As tabelas definidas na migration local `032_etapa1_novas_tabelas_rls.sql` (`pro
 
 ---
 
-## 5. Supabase Storage (Buckets Ativos no Cloud)
+## 5. Supabase Storage (Buckets Ativos no Cloud — Plano PRO)
 
-| Bucket | Visibilidade Atual | Uso na Aplicação |
-| :--- | :---: | :--- |
-| `evidencias` | Público | **Bucket principal** de fotos/PDFs das respostas RTRS, pendências e documentos gerais |
-| `documentos-e-midias` | Público | **Bucket de fallback** automático caso o upload em `evidencias` falhe |
-| `auditoria-evidencias` | Público | Bucket auxiliar legado mantido para compatibilidade de URLs históricas |
+> **Configuração Global no Painel (*Storage → Files → Settings*):**
+> - **Enable image transformation:** `ON` (otimização e redimensionamento de imagens em voo).
+> - **Global file size limit:** **`10 MB`** (`file_size_limit = null` nos buckets herda esse teto global; arquivos acima de 10 MB recebem `413 EntityTooLarge`). O frontend valida esse limite antes do envio em [`evidenceService.ts`](../frontend/src/lib/evidenceService.ts) (`MAX_UPLOAD_FILE_SIZE_MB = 10`) com aviso claro ao usuário.
 
-> **Recomendação de Produção:** Ver checklist de hardening em [`04_seguranca_e_rls.md`](./04_seguranca_e_rls.md) sobre migração futura para buckets privados com *Signed URLs*.
+| Bucket | Visibilidade Atual | Políticas de Upload (`INSERT`) | Uso na Aplicação |
+| :--- | :---: | :---: | :--- |
+| `evidencias` | Público | Ativa (`authenticated` / `anon` + `is_active_user()`) | **Bucket principal** de fotos/PDFs das respostas RTRS, pendências e documentos gerais |
+| `documentos-e-midias` | Público | Sem política `INSERT` ativa no Cloud | Bucket auxiliar (não usado para `413` nem erros RLS) |
+| `auditoria-evidencias` | Público | Legado | Bucket auxiliar legado mantido para compatibilidade de URLs históricas |
+
+> **Recomendação de Produção:** Ver checklist de hardening em [`04_seguranca_e_rls.md`](./04_seguranca_e_rls.md) sobre migração futura para buckets privados com *Signed URLs*. Caso aumente o *Global file size limit* no painel do Supabase, atualize `MAX_UPLOAD_FILE_SIZE_MB` em `frontend/src/lib/evidenceService.ts`.
 
 ---
 
@@ -208,12 +216,12 @@ Definido em [`frontend/src/lib/offlineDb.ts`](../frontend/src/lib/offlineDb.ts) 
 
 | Store IndexedDB | Chave Primária & Índices | Papel |
 | :--- | :--- | :--- |
-| `sync_journal` | `++id, [auditoria_id+pergunta_id], auditoria_id, status, created_at` | Journal atômico (WAL) de respostas, anexos blob e exclusões (`is_explicit_delete`) |
+| `sync_journal` | `++id, [auditoria_id+pergunta_id], auditoria_id, status, created_at` | Journal atômico (WAL) de respostas, múltiplos anexos (`pending_attachments`), `removed_urls` e exclusões (`is_explicit_delete`) |
 | `outbox_mutations` | `++id, client_mutation_id, table, status, created_at, next_retry_at, [table+status]` | Fila genérica de mutações offline (`insert`, `update`, `upsert`, `delete`) com backoff |
 | `outbox_files` | `id, client_mutation_id, bucket, status, created_at, next_retry_at` | Fila dedicada de arquivos binários aguardando upload para o Storage |
 | `cached_perguntas` | `id, secao, numero_criterio, ordem` | Cache local dos 115 critérios RTRS |
-| `cached_auditorias` | `id, propriedade_id, tecnico_responsavel_id, status, data_agendamento, updated_at` | Cache local de auditorias e metadados das fazendas |
-| `cached_respostas` | `[auditoria_id+pergunta_id], auditoria_id, pergunta_id` | Espelho local das respostas para leitura instantânea (0ms) |
-| `cached_pendencias` | `id, propriedade_id, auditoria_id, status` | Cache local de pendências por fazenda |
-| `read_cache` | `key, updated_at` | Cache genérico chave-valor para consultas auxiliares |
+| `cached_auditorias` | `id, propriedade_id, tecnico_responsavel_id, status, data_agendamento, updated_at` | Cache local de auditorias/fazendas, reconciliado atomicamente via `reconcileCachedAuditorias` sem perder dados offline |
+| `cached_respostas` | `[auditoria_id+pergunta_id], auditoria_id, pergunta_id` | Espelho local das respostas (`evidencias`, `evidencia_uploaded_at`) para leitura instantânea (0ms) |
+| `cached_pendencias` | `id, propriedade_id, auditoria_id, status` | Cache local de pendências por fazenda (`reconcileCachedPendencias`) |
+| `read_cache` | `key, updated_at` | Cache chave-valor (`tecnico_propriedades`, `tecnico_map_geojson_<userId>`, `tecnico_documentos_unified`) |
 | `app_metadata` | `key` | Metadados de controle (ex.: timestamp da última preparação do Modo Campo) |

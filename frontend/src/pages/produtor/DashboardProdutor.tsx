@@ -42,6 +42,12 @@ import AIInsightsPanel from '../../components/ui/AIInsightsPanel';
 import { aiService } from '../../services/aiService';
 import siteContent from '../../config/site_content.json';
 import { supabase } from '../../lib/supabase';
+import {
+  MAX_UPLOAD_FILE_SIZE_BYTES,
+  MAX_UPLOAD_FILE_SIZE_MB,
+  getFileTooLargeMessage,
+  isPayloadTooLargeError
+} from '../../lib/evidenceService';
 import { resolveFarmEtapa } from '../../lib/etapaUtils';
 import { resolveMunicipioFromCarOrName } from '../../lib/geoUtils';
 import { cleanEvidenceUrl, isPdfEvidence } from '../../lib/evidenceService';
@@ -649,7 +655,7 @@ export default function DashboardProdutor() {
       // Gerar FeatureCollection para o mapa EXCLUSIVAMENTE dos imóveis do produtor logado
       if (safeProps.length > 0) {
         const features = await Promise.all(
-          safeProps.map(async (p: any, index: number) => {
+          safeProps.map(async (p: any) => {
             let geom = p.geom;
 
             if (typeof geom === 'string') {
@@ -732,13 +738,9 @@ export default function DashboardProdutor() {
               };
             }
 
-            if (!geom || typeof geom !== 'object' || !geom.type || !geom.coordinates) {
-              const latBase = -20.4 - (index * 0.15);
-              const lngBase = -54.6 - (index * 0.15);
-              geom = {
-                type: 'Polygon',
-                coordinates: [[[lngBase, latBase], [lngBase + 0.05, latBase], [lngBase + 0.05, latBase - 0.05], [lngBase, latBase - 0.05], [lngBase, latBase]]]
-              };
+            const hasGeometry = Boolean(geom && typeof geom === 'object' && geom.type && geom.coordinates);
+            if (!hasGeometry) {
+              geom = null;
             }
 
             const openPendsCount = pends.filter((x: any) => x.propriedade_id === p.id && x.status === 'Pendente').length;
@@ -752,9 +754,10 @@ export default function DashboardProdutor() {
                 municipio: resolvedMunicipio,
                 codigo_car: p.codigo_car || p.codigo_sigef || null,
                 area_soja_ha: p.area_soja_ha || null,
-                status: openPendsCount > 0 ? `${openPendsCount} Pendência(s)` : 'Regularizada'
+                status: openPendsCount > 0 ? `${openPendsCount} Pendência(s)` : 'Regularizada',
+                hasGeometry
               },
-              geometry: geom
+              geometry: (hasGeometry ? geom : null) as any
             };
           })
         );
@@ -947,6 +950,11 @@ export default function DashboardProdutor() {
   const handleUploadEvidenceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !selectedPendency) return;
+    if (file.size > MAX_UPLOAD_FILE_SIZE_BYTES) {
+      warning(getFileTooLargeMessage(file.name, file.size));
+      e.target.value = '';
+      return;
+    }
     setUploadingFile(true);
     try {
       const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -966,6 +974,9 @@ export default function DashboardProdutor() {
       if (!upErr) {
         const { data: { publicUrl } } = supabase.storage.from('evidencias').getPublicUrl(filePath);
         urlToUse = publicUrl;
+      } else if (isPayloadTooLargeError(upErr)) {
+        error(getFileTooLargeMessage(file.name, file.size));
+        return;
       } else {
         const { error: secErr } = await supabase.storage
           .from('documentos-e-midias')
@@ -1089,6 +1100,13 @@ export default function DashboardProdutor() {
   const filteredFarms = farmsData.features.filter(f =>
     (f.properties?.name || '').toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  const mapFarmsData: FeatureCollection = useMemo(() => ({
+    type: 'FeatureCollection',
+    features: farmsData.features.filter(
+      f => f.properties?.hasGeometry !== false && Boolean(f.geometry)
+    )
+  }), [farmsData]);
 
   // Índice da etapa atual na Linha do Tempo RTRS (1 a 4)
   const currentJourneyIndex = useMemo(() => {
@@ -1604,15 +1622,22 @@ export default function DashboardProdutor() {
                           <h3 className="font-extrabold text-foreground text-sm group-hover:text-primary transition-colors">
                             {feature.properties?.name}
                           </h3>
-                          {openPendsCount === 0 ? (
-                            <span className="flex items-center gap-1 text-[9px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-md uppercase tracking-wider border border-emerald-200 shrink-0">
-                              <CheckCircle2 className="w-3 h-3" /> Regular
-                            </span>
-                          ) : (
-                            <span className="flex items-center gap-1 text-[9px] font-bold text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded-md uppercase tracking-wider border border-amber-200 shrink-0">
-                              <AlertTriangle className="w-3 h-3" /> {openPendsCount} Pendência(s)
-                            </span>
-                          )}
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                            {feature.properties?.hasGeometry === false && (
+                              <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200/80 shrink-0">
+                                Polígono pendente
+                              </span>
+                            )}
+                            {openPendsCount === 0 ? (
+                              <span className="flex items-center gap-1 text-[9px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-md uppercase tracking-wider border border-emerald-200 shrink-0">
+                                <CheckCircle2 className="w-3 h-3" /> Regular
+                              </span>
+                            ) : (
+                              <span className="flex items-center gap-1 text-[9px] font-bold text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded-md uppercase tracking-wider border border-amber-200 shrink-0">
+                                <AlertTriangle className="w-3 h-3" /> {openPendsCount} Pendência(s)
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         {/* Dados Reais da Propriedade */}
@@ -1756,8 +1781,9 @@ export default function DashboardProdutor() {
           <div className="lg:col-span-2 relative">
             <div className="h-[600px] w-full rounded-2xl overflow-hidden border border-slate-100 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.05)] relative">
               <MapView
-                farms={farmsData}
-                selectedFarmId={selectedFarmId}
+                farms={mapFarmsData}
+                selectedFarmId={mapFarmsData.features.some(f => f.properties?.id === selectedFarmId) ? selectedFarmId : null}
+                onSelectFarm={setSelectedFarmId}
                 interactive={true}
               />
             </div>
@@ -2246,7 +2272,7 @@ export default function DashboardProdutor() {
                 </div>
 
                 <div className="space-y-2">
-                  <label className="text-sm font-semibold text-foreground block">Arquivo de Evidência (Foto ou PDF)</label>
+                  <label className="text-sm font-semibold text-foreground block">Arquivo de Evidência (Foto ou PDF — máx. {MAX_UPLOAD_FILE_SIZE_MB} MB)</label>
                   <div className="flex items-center gap-2">
                     <input
                       type="file"

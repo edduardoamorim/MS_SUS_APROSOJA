@@ -54,8 +54,8 @@ const cartoVoyagerStyle: any = {
   ]
 };
 
-// Curva Easing de Altíssima Suavidade (Sine Ease-In-Out para voos de câmera suaves e graduais)
-const smoothSineEasing = (t: number) => 0.5 - Math.cos(t * Math.PI) / 2;
+// Curva Easing de Altíssima Suavidade (Cubic Ease-In-Out para voos de câmera cinematográficos)
+const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
 export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, embargoes, municipalities, selectedFarmId, onMapClick, onSelectFarm, interactive = true, activeTab, isVisible }: MapViewProps) {
   const mapRef = useRef<MapRef>(null);
@@ -77,10 +77,16 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
 
     if (!farms || !farms.features || farms.features.length === 0) return;
 
-    let targetFeatures = farms.features;
+    const validFeatures = farms.features.filter(
+      f => f.properties?.hasGeometry !== false && Boolean(f.geometry)
+    );
+    if (validFeatures.length === 0) return;
+
+    let targetFeatures = validFeatures;
     if (selectedFarmId) {
-      const match = farms.features.filter(f => f.properties?.id === selectedFarmId);
-      if (match.length > 0) targetFeatures = match;
+      const match = validFeatures.filter(f => f.properties?.id === selectedFarmId);
+      if (match.length === 0) return;
+      targetFeatures = match;
     }
 
     let minLng = Infinity, minLat = Infinity, maxLng = -Infinity, maxLat = -Infinity;
@@ -127,16 +133,56 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
 
       try {
         const isSingle = !!selectedFarmId;
-        mapRef.current.fitBounds(
-          [[minLng, minLat], [maxLng, maxLat]],
-          {
-            padding: isSingle ? 90 : 70,
-            maxZoom: isSingle ? 14 : 11,
-            duration: isFirstFrame ? 0 : 700,
-            essential: true,
-            easing: smoothSineEasing
+        if (isFirstFrame) {
+          mapRef.current.fitBounds(
+            [[minLng, minLat], [maxLng, maxLat]],
+            {
+              padding: isSingle ? 90 : 70,
+              maxZoom: isSingle ? 14.5 : 11,
+              duration: 0,
+              essential: true
+            }
+          );
+        } else if (isSingle) {
+          const map = mapRef.current.getMap?.();
+          const cam = map?.cameraForBounds?.(
+            [[minLng, minLat], [maxLng, maxLat]],
+            { padding: 90, maxZoom: 14.5 }
+          );
+          if (cam && cam.center && map?.flyTo) {
+            map.flyTo({
+              center: cam.center,
+              zoom: Math.min(cam.zoom ?? 13.5, 14.5),
+              curve: 1.45,
+              speed: 1.1,
+              duration: 1350,
+              easing: easeInOutCubic,
+              essential: true
+            });
+          } else {
+            mapRef.current.fitBounds(
+              [[minLng, minLat], [maxLng, maxLat]],
+              {
+                padding: 90,
+                maxZoom: 14.5,
+                duration: 1250,
+                easing: easeInOutCubic,
+                essential: true
+              }
+            );
           }
-        );
+        } else {
+          mapRef.current.fitBounds(
+            [[minLng, minLat], [maxLng, maxLat]],
+            {
+              padding: 70,
+              maxZoom: 11,
+              duration: 1100,
+              easing: easeInOutCubic,
+              essential: true
+            }
+          );
+        }
       } catch (e) {
         console.warn('Erro ao ajustar limites do mapa:', e);
       }
@@ -163,6 +209,11 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
   }, [activeTab, isVisible]);
 
   const handleClick = (e: any) => {
+    const clickedFeature = e?.features?.[0];
+    if (clickedFeature?.properties?.id && onSelectFarm) {
+      onSelectFarm(String(clickedFeature.properties.id));
+      return;
+    }
     if (onMapClick && e.lngLat) {
       onMapClick(e.lngLat.lng, e.lngLat.lat);
     }
@@ -184,6 +235,7 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
         maxZoom={18}
         mapStyle={cartoVoyagerStyle}
         interactive={interactive}
+        interactiveLayerIds={farms ? ['farms-fill', 'farms-line', 'farms-circle'] : undefined}
         onClick={handleClick}
         onLoad={() => animateToBounds(true)}
         reuseMaps
@@ -246,7 +298,9 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
               type="fill"
               paint={{
                 'fill-color': ['coalesce', ['get', 'color'], '#10b981'],
-                'fill-opacity': 0.2
+                'fill-opacity': selectedFarmId
+                  ? ['case', ['==', ['get', 'id'], selectedFarmId], 0.34, 0.12]
+                  : 0.22
               }}
             />
             {/* Linha dos Limites da Fazenda (Cor do Técnico) */}
@@ -255,8 +309,12 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
               type="line"
               paint={{
                 'line-color': ['coalesce', ['get', 'color'], '#047857'],
-                'line-width': 3.5,
-                'line-opacity': 0.95
+                'line-width': selectedFarmId
+                  ? ['case', ['==', ['get', 'id'], selectedFarmId], 4.5, 2.5]
+                  : 3.5,
+                'line-opacity': selectedFarmId
+                  ? ['case', ['==', ['get', 'id'], selectedFarmId], 1, 0.55]
+                  : 0.92
               }}
             />
             {/* Marcadores APENAS para geometrias do tipo Ponto (Point) - Sem bolinhas nos vértices de polígonos */}

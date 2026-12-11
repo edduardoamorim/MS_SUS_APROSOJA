@@ -122,9 +122,11 @@ sequenceDiagram
 ```
 
 ### 4.3. Proteções Críticas Implementadas
-- **Anti-Ressurreição de Evidências Excluídas**: `removeEvidenceLocally()` remove blobs tanto por caminho com `/` quanto com `_`, grava `is_explicit_delete = true` no `sync_journal`, marca tombstone em memória no `QuestionarioRTRS` e o `syncEngine` verifica exclusão concorrente antes de fazer upsert no PostgreSQL.
+- **Anti-Ressurreição de Evidências Excluídas**: `removeEvidenceLocally()` e `removeSingleEvidenceLocally()` removem blobs tanto por caminho com `/` quanto com `_`, gravam `is_explicit_delete = true` / `removed_urls` no `sync_journal`, marcam tombstone em memória no `QuestionarioRTRS` e o `syncEngine` verifica exclusão concorrente antes de fazer upsert no PostgreSQL.
+- **Múltiplos Anexos & Limite de 10 MB (`413 EntityTooLarge`)**: cada critério RTRS suporta até **5 anexos** (`evidencias JSONB`). O frontend valida o teto global de **10 MB** configurado no Supabase Storage antes de enfileirar arquivos grandes (exibindo alerta claro ao usuário) e o `syncEngine` isola erros `413` sem cair em fallback falso de `[Sessão Expirada]` nem loop de reenvio.
+- **Reconciliação Segura de Cache & Zero Layout Shift no Reload**: `reconcileCachedAuditorias` remove do Dexie fazendas/auditorias excluídas no servidor preservando 100% dos itens pendentes na outbox/journal; `AuthContext` hidrata sessão/role em 0ms sem tela branca no `F5`; `DashboardTecnico` + `MapView` usam cache por usuário e assinatura estável de bounds para evitar saltos de zoom e reordenação dupla de cards.
 - **Submissão em Lote Otimizada**: ao concluir os 115 critérios, `QuestionarioRTRS.handleSubmit()` executa `bulkRecordAuditChanges` + `Promise.all` de lotes no Supabase (`respostas_auditoria` e `pendencias`), evitando tempestades de eventos (`ms:outbox-changed` com debounce de `80ms`).
-- **Auto-Recuperação de Imagens**: `evidenceService.ts` (`resolveEvidenceUrlAsync`) tenta recuperar URLs expiradas ou locais buscando no `sync_journal`, `outbox_files` e `cached_respostas` sem ressuscitar evidências deletadas.
+- **Auto-Recuperação de Imagens & Central Documental Unificada**: `evidenceService.ts` (`resolveEvidenceUrlAsync`) tenta recuperar URLs expiradas ou locais sem ressuscitar evidências deletadas, enquanto `documentsService.ts` unifica a visão documental entre Técnico, Gestor e Produtor com lightbox padronizado (`EvidencePreviewModal.tsx`).
 
 ---
 

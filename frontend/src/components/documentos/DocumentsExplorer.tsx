@@ -23,7 +23,13 @@ import Modal from '../ui/Modal';
 import ConfirmAction from '../ui/ConfirmAction';
 import EvidencePreviewModal from '../ui/EvidencePreviewModal';
 import { useToast } from '../../context/ToastContext';
-import { cleanEvidenceUrl, isPdfEvidence } from '../../lib/evidenceService';
+import {
+  cleanEvidenceUrl,
+  isPdfEvidence,
+  MAX_UPLOAD_FILE_SIZE_BYTES,
+  MAX_UPLOAD_FILE_SIZE_MB,
+  getFileTooLargeMessage,
+} from '../../lib/evidenceService';
 import { formatUltimaAlteracao } from '../../lib/dateUtils';
 import { normalizeDocumentCategory } from '../../services/documentsService';
 
@@ -232,6 +238,11 @@ export default function DocumentsExplorer({
     if (!onUploadDocument) return;
     if (!newDocData.nome.trim() || !newDocData.propriedade_id || newDocData.files.length === 0) {
       warning('Preencha o nome do documento, selecione a propriedade e ao menos um arquivo.');
+      return;
+    }
+    const oversizedFile = newDocData.files.find((f) => f.size > MAX_UPLOAD_FILE_SIZE_BYTES);
+    if (oversizedFile) {
+      warning(getFileTooLargeMessage(oversizedFile.name, oversizedFile.size));
       return;
     }
     setUploadingFile(true);
@@ -996,19 +1007,31 @@ export default function DocumentsExplorer({
 
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1">
-                Arquivo(s) (Imagem ou PDF — selecione um ou vários)
+                Arquivo(s) (Imagem ou PDF — máx. {MAX_UPLOAD_FILE_SIZE_MB} MB por arquivo)
               </label>
               <input
                 type="file"
                 multiple
                 required
                 accept="image/*,application/pdf"
-                onChange={(e) =>
+                onChange={(e) => {
+                  const selected = e.target.files ? Array.from(e.target.files) : [];
+                  const validFiles: File[] = [];
+                  for (const file of selected) {
+                    if (file.size > MAX_UPLOAD_FILE_SIZE_BYTES) {
+                      warning(getFileTooLargeMessage(file.name, file.size));
+                    } else {
+                      validFiles.push(file);
+                    }
+                  }
+                  if (validFiles.length === 0) {
+                    e.target.value = '';
+                  }
                   setNewDocData((prev) => ({
                     ...prev,
-                    files: e.target.files ? Array.from(e.target.files) : [],
-                  }))
-                }
+                    files: validFiles,
+                  }));
+                }}
                 className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs cursor-pointer"
               />
               {newDocData.files.length > 0 && (

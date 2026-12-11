@@ -28,42 +28,6 @@ const SUGESTOES_REPROVACAO = [
   'Revisar enquadramento de critérios marcados como N/A',
 ];
 
-const MOCK_CRITERIOS_FALLBACK: PanoramaCriterioItem[] = [
-  {
-    id: 'm1',
-    secao: 'Princípio 1: Legislação & Negócios',
-    criterio: '1.1',
-    enunciado: 'A propriedade possui reserva legal averbada e protegida?',
-    conforme: true,
-    nao_se_aplica: false,
-    observacao: 'Área devidamente delimitada e preservada.',
-    evidencia: 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?w=400&h=300&fit=crop',
-    ponderacao: 'Imediata',
-  },
-  {
-    id: 'm2',
-    secao: 'Princípio 2: Condições Trabalhistas',
-    criterio: '2.1',
-    enunciado: 'Todos os colaboradores possuem EPI completo e registro?',
-    conforme: true,
-    nao_se_aplica: false,
-    observacao: 'Treinamentos e fichas de entrega conferidas.',
-    evidencia: 'https://images.unsplash.com/photo-1588681664899-f142ff2dc9b1?w=400&h=300&fit=crop',
-    ponderacao: 'Curto Prazo',
-  },
-  {
-    id: 'm3',
-    secao: 'Princípio 4: Gestão Ambiental',
-    criterio: '4.2',
-    enunciado: 'Existe sistema de descarte correto para embalagens de defensivos?',
-    conforme: false,
-    nao_se_aplica: false,
-    observacao: 'Necessita ampliação do depósito de descarte tríplice lavagem.',
-    evidencia: null,
-    ponderacao: 'Médio Prazo',
-  },
-];
-
 export interface AuditUnifiedInspectionModalProps {
   isOpen: boolean;
   mode: 'deliberacao' | 'inspecao';
@@ -283,9 +247,6 @@ export default function AuditUnifiedInspectionModal({
         });
         setAllPanoramaCriterios(allCriterios);
         setAnsweredCriterios(answered);
-      } else if (isMockAudit || (!resolvedAuditId && mode === 'deliberacao')) {
-        setAllPanoramaCriterios(MOCK_CRITERIOS_FALLBACK);
-        setAnsweredCriterios(MOCK_CRITERIOS_FALLBACK);
       } else {
         setAllPanoramaCriterios([]);
         setAnsweredCriterios([]);
@@ -351,8 +312,7 @@ export default function AuditUnifiedInspectionModal({
   const producerEmail =
     rawEmail &&
     typeof rawEmail === 'string' &&
-    rawEmail.trim().length > 0 &&
-    !rawEmail.includes('edward.produtor@aprosojams.org.br')
+    rawEmail.trim().length > 0
       ? rawEmail.trim()
       : 'Não informado';
 

@@ -146,6 +146,7 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
   const [loadingCar, setLoadingCar] = useState(false);
   const [showCarDropdown, setShowCarDropdown] = useState(false);
   const carInputRef = useRef<HTMLInputElement>(null);
+  const latestCarCleanRef = useRef<string>(stripNonAlphanumeric(initialCodigoCar));
 
   // SIGEF State
   const [sigefQuery, setSigefQuery] = useState('');
@@ -181,7 +182,9 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
 
   const handleCarInput = (value: string) => {
     const clean = stripNonAlphanumeric(value);
+    latestCarCleanRef.current = clean;
     setCarRaw(clean);
+    setActiveGeom(null);
     
     // Sempre aplicar a formatação canônica do CAR (ex: MS-5006606-D581.3C88.A7F6...)
     const formatted = formatCarCode(clean);
@@ -204,6 +207,55 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
       setCarSuggestions([]);
       setShowCarDropdown(false);
     }
+  };
+
+  const resolveCarSuggestionGeom = async (suggestion: any): Promise<any | null> => {
+    if (suggestion.geom) {
+      return typeof suggestion.geom === 'string' && suggestion.geom.trim().startsWith('{')
+        ? JSON.parse(suggestion.geom)
+        : suggestion.geom;
+    }
+
+    const cod_imovel = suggestion.codigosica || suggestion.cod_imovel || suggestion.numerocar || '';
+    if (!suggestion.id && !cod_imovel) return null;
+
+    try {
+      let carGeomData: { geom?: any } | null = null;
+      if (suggestion.id) {
+        const { data: byId } = await supabase
+          .from('imoveis_car')
+          .select('geom')
+          .eq('id', suggestion.id)
+          .limit(1)
+          .maybeSingle();
+        carGeomData = byId;
+      }
+      if (!carGeomData?.geom && cod_imovel) {
+        const { data: byCod } = await supabase
+          .from('imoveis_car')
+          .select('geom')
+          .eq('cod_imovel', cod_imovel)
+          .limit(1)
+          .maybeSingle();
+        carGeomData = byCod;
+      }
+      if (!carGeomData?.geom && cod_imovel) {
+        const { data: carGeomData2 } = await supabase
+          .from('imoveis_car')
+          .select('geom')
+          .eq('codigosica', cod_imovel)
+          .limit(1)
+          .maybeSingle();
+        carGeomData = carGeomData2;
+      }
+      if (carGeomData?.geom) {
+        return typeof carGeomData.geom === 'string' && carGeomData.geom.trim().startsWith('{')
+          ? JSON.parse(carGeomData.geom)
+          : carGeomData.geom;
+      }
+    } catch (e) {}
+
+    return null;
   };
 
   const fetchCarSuggestions = async (rawInput: string, formatted: string, clean: string) => {
@@ -252,6 +304,36 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
 
       setCarSuggestions(uniqueResults);
       setShowCarDropdown(uniqueResults.length > 0);
+
+      // Resolução automática de geometria quando usuário cola/digita CAR completo sem clicar no dropdown
+      if (clean.length >= 25 && uniqueResults.length > 0) {
+        const exactMatch = uniqueResults.find(item => {
+          const c1 = stripNonAlphanumeric(item.cod_imovel || '');
+          const c2 = stripNonAlphanumeric(item.codigosica || '');
+          return (c1 && c1 === clean) || (c2 && c2 === clean);
+        });
+        const autoMatch = exactMatch || (uniqueResults.length === 1 ? uniqueResults[0] : null);
+        if (autoMatch) {
+          const resolvedGeom = await resolveCarSuggestionGeom(autoMatch);
+          if (resolvedGeom && latestCarCleanRef.current === clean) {
+            const suggestedName = autoMatch.nomeprop_1 || autoMatch.nome_imovel || '';
+            const finalName = (!nomeFazenda || nomeFazenda === 'Fazenda Nova') && suggestedName
+              ? suggestedName
+              : nomeFazenda;
+            if (finalName !== nomeFazenda) {
+              setNomeFazenda(finalName);
+            }
+            setActiveGeom(resolvedGeom);
+            onChange({
+              nome_fazenda: finalName,
+              codigo_car: formatted,
+              codigo_sigef: '',
+              origem: 'CAR',
+              geom: resolvedGeom
+            });
+          }
+        }
+      }
     } catch (err) {
       console.warn('Erro ao buscar CAR:', err);
       setCarSuggestions([]);
@@ -265,6 +347,7 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
     const cod_imovel = suggestion.codigosica || suggestion.cod_imovel || suggestion.numerocar || '';
     const nome_fazenda = suggestion.nomeprop_1 || suggestion.nome_imovel || nomeFazenda || '';
     const clean = stripNonAlphanumeric(cod_imovel);
+    latestCarCleanRef.current = clean;
     setCarRaw(clean);
     setCarFormatted(cod_imovel);
     setShowCarDropdown(false);
@@ -274,45 +357,7 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
       setNomeFazenda(nome_fazenda);
     }
 
-    // Usar geometria direta se disponível
-    let geom = suggestion.geom || null;
-
-    if (!geom && (suggestion.id || cod_imovel)) {
-      try {
-        let carGeomData: { geom?: any } | null = null;
-        if (suggestion.id) {
-          const { data: byId } = await supabase
-            .from('imoveis_car')
-            .select('geom')
-            .eq('id', suggestion.id)
-            .limit(1)
-            .maybeSingle();
-          carGeomData = byId;
-        }
-        if (!carGeomData?.geom && cod_imovel) {
-          const { data: byCod } = await supabase
-            .from('imoveis_car')
-            .select('geom')
-            .eq('cod_imovel', cod_imovel)
-            .limit(1)
-            .maybeSingle();
-          carGeomData = byCod;
-        }
-        if (!carGeomData?.geom && cod_imovel) {
-          const { data: carGeomData2 } = await supabase
-            .from('imoveis_car')
-            .select('geom')
-            .eq('codigosica', cod_imovel)
-            .limit(1)
-            .maybeSingle();
-          carGeomData = carGeomData2;
-        }
-        if (carGeomData?.geom) {
-          geom = typeof carGeomData.geom === 'string' && carGeomData.geom.trim().startsWith('{') ? JSON.parse(carGeomData.geom) : carGeomData.geom;
-        }
-      } catch (e) {}
-    }
-
+    const geom = await resolveCarSuggestionGeom(suggestion);
     setActiveGeom(geom);
 
     onChange({
@@ -617,7 +662,7 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
                 }
               }}
               className="w-full px-3 py-2 bg-background border border-input rounded-xl text-sm focus:ring-2 focus:ring-primary focus:border-transparent focus:outline-none text-foreground font-mono tracking-wide"
-              maxLength={35}
+              maxLength={50}
             />
             {loadingCar && (
               <Loader2 className="w-4 h-4 animate-spin text-primary absolute right-3 top-2.5" />

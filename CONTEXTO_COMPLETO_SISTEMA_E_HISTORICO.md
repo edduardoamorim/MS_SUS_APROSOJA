@@ -2,7 +2,7 @@
 
 **Projeto:** MS Sustentável (APROSOJA/MS)  
 **Destinatário:** Equipe Técnica, DevOps e Agentes de IA  
-**Última Atualização:** Novembro de 2026  
+**Última Atualização:** Dezembro de 2026  
 **Repositório GitHub:** `edduardoamorim/MS_SUS_APROSOJA` (Branch `main`)  
 **Hospedagem Frontend:** Vercel (`Root Directory: frontend`)  
 **Backend:** Supabase Cloud (PostgreSQL 17 + PostGIS + Auth + Storage + Edge Functions)
@@ -24,22 +24,24 @@ O **MS Sustentável** é a plataforma web/PWA da **APROSOJA/MS** para gestão de
 
 ## 2. ARQUITETURA ATUAL DO FRONTEND (`frontend/`)
 
-- **Stack:** React 19.2, TypeScript 5.9, Vite 8, Tailwind CSS v4, React Router DOM v7, Leaflet 1.9 + React-Leaflet 5, Dexie v4 (IndexedDB), `vite-plugin-pwa` (Workbox), jsPDF + jspdf-autotable, Lucide React e Recharts.
-- **Arquitetura Unificada (Frentes 1–5 concluídas):**
+- **Stack:** React 19.2, TypeScript 6.0, Vite 8, Tailwind CSS v4, React Router DOM v7, MapLibre GL 5 + `react-map-gl` 8, Dexie v4 (IndexedDB), `vite-plugin-pwa` (Workbox), jsPDF + jspdf-autotable, Lucide React e Google Gemini.
+- **Arquitetura Unificada (Frentes 1–5 + Hardening Offline/UX concluídos):**
+  - **Bootstrap & Sessão (0ms):** [`AuthContext.tsx`](frontend/src/context/AuthContext.tsx) hidrata sessão e role em cache síncrono no `F5` sem desmontar a página, com revalidação silenciosa em background e skeleton estrutural no [`ProtectedRoute.tsx`](frontend/src/components/security/ProtectedRoute.tsx).
   - **Cálculo Canônico de Score:** [`frontend/src/lib/rtrsScoreUtils.ts`](frontend/src/lib/rtrsScoreUtils.ts) — fonte única de verdade para os 115 critérios ativos (`ativo !== false`), garantindo **100% de paridade numérica** entre Técnico, Gestor, Produtor e relatório PDF.
   - **Shell e Modais Unificados de Auditoria:**
     - [`AuditWorkspaceShell.tsx`](frontend/src/components/auditoria/AuditWorkspaceShell.tsx)
     - [`AuditUnifiedInspectionModal.tsx`](frontend/src/components/auditoria/AuditUnifiedInspectionModal.tsx)
     - [`AuditReadOnlyCriteriosList.tsx`](frontend/src/components/auditoria/AuditReadOnlyCriteriosList.tsx)
     - [`AuditFichaSummaryView.tsx`](frontend/src/components/auditoria/AuditFichaSummaryView.tsx)
-    - [`QuestionarioRTRS.tsx`](frontend/src/components/auditoria/QuestionarioRTRS.tsx) (submissão em lote único + tombstones de evidência + sincronização offline)
+    - [`QuestionarioRTRS.tsx`](frontend/src/components/auditoria/QuestionarioRTRS.tsx) (submissão em lote único + suporte a **até 5 anexos por critério** + validação de **10 MB** + tombstones de evidência + sincronização offline)
     - [`RevisaoAuditoria.tsx`](frontend/src/components/auditoria/RevisaoAuditoria.tsx) e [`AuditDetailModal.tsx`](frontend/src/components/auditoria/AuditDetailModal.tsx)
-  - **Componentes Compartilhados Transversais:**
-    - [`EvidencePreviewModal.tsx`](frontend/src/components/ui/EvidencePreviewModal.tsx) (Lightbox unificado de imagens e PDFs)
-    - [`DocumentsExplorer.tsx`](frontend/src/components/documentos/DocumentsExplorer.tsx) (Central documental reutilizada pelos 3 perfis)
+  - **Componentes e Serviços Compartilhados Transversais:**
+    - [`documentsService.ts`](frontend/src/services/documentsService.ts) (consolidação única de evidências RTRS, regularizações e docs gerais entre Técnico, Gestor e Produtor)
+    - [`EvidencePreviewModal.tsx`](frontend/src/components/ui/EvidencePreviewModal.tsx) (Lightbox padronizado com tamanho fixo responsivo, carregamento suave e galeria/carrossel de múltiplos anexos + PDFs)
+    - [`DocumentsExplorer.tsx`](frontend/src/components/documentos/DocumentsExplorer.tsx) (Central documental reutilizada pelos 3 perfis com upload múltiplo e validação de 10 MB)
     - [`PendenciasManagerModal.tsx`](frontend/src/components/pendencias/PendenciasManagerModal.tsx) (Gestão completa de não conformidades + `PendenciaStatusBadge`)
     - [`PageHeader.tsx`](frontend/src/components/ui/PageHeader.tsx) e [`BaseLayout.tsx`](frontend/src/components/layout/BaseLayout.tsx)
-  - **Motor Offline-First (2PC):** [`offlineDb.ts`](frontend/src/lib/offlineDb.ts), [`syncEngine.ts`](frontend/src/services/syncEngine.ts), [`precacheService.ts`](frontend/src/services/precacheService.ts) e [`useNetworkStatus.ts`](frontend/src/hooks/useNetworkStatus.ts) (9 stores Dexie v4).
+  - **Motor Offline-First (2PC) & Reconciliação Segura:** [`offlineDb.ts`](frontend/src/lib/offlineDb.ts) (`reconcileCachedAuditorias` com poda atômica sem perda de itens pendentes), [`syncEngine.ts`](frontend/src/services/syncEngine.ts) (tratamento explícito de `413 EntityTooLarge` sem falso `[Sessão Expirada]`), [`precacheService.ts`](frontend/src/services/precacheService.ts) e [`useNetworkStatus.ts`](frontend/src/hooks/useNetworkStatus.ts) (9 stores Dexie v4).
   - **Motor de Relatório PDF Oficial RTRS:** [`frontend/src/lib/pdf/`](frontend/src/lib/pdf/) (capa, panorama de conformidade, matriz de prazos, critérios detalhados e área de assinaturas).
 
 ---
@@ -56,16 +58,17 @@ Todas as 9 tabelas de domínio possuem **RLS habilitado (`rls_enabled = true`)**
 2. **`propriedades`**: `id`, `produtor_id`, `tecnico_id`, `nome_fazenda`, `nome_produtor`, `codigo_car`, `codigo_sigef`, `origem_cadastro`, `municipio`, `area_soja_ha`, `etapa` (`Prospecção` | `Auditoria Prévia` | `Auditoria Oficial`), `geom` (`GEOMETRY`), `created_at`, `updated_at`. *(Trigger `protect_propriedades_privileged_fields` protege `etapa`, `tecnico_id`, `produtor_id`).*
 3. **`auditorias`**: `id`, `propriedade_id`, `tecnico_responsavel_id`, `data_agendamento`, `status` (`Autoavaliação`, `Visita de Campo`, `Em Andamento`, `Em Análise`, `Aguardando Aprovação`, `Acompanhamento`, `Certificada`), `etapa`, `created_at`, `updated_at`. *(Não possui `data_realizacao`; usa `updated_at`/`data_agendamento`).*
 4. **`perguntas_rtrs`**: **115 critérios oficiais ativos** distribuídos nos 5 Princípios RTRS (`secao`, `numero_criterio`, `enunciado`, `criterio`, `ponderacao`, `orientacao`, `interpretacao_nacional`, `ativo`, `ordem`).
-5. **`respostas_auditoria`**: `id`, `auditoria_id`, `pergunta_id`, `conforme`, `nao_se_aplica`, `observacoes` ⚠️ *(PLURAL, nunca `observacao`)*, `evidencia_url`, `created_at`, `updated_at`. Constraint única `(auditoria_id, pergunta_id)`.
+5. **`respostas_auditoria`**: `id`, `auditoria_id`, `pergunta_id`, `conforme`, `nao_se_aplica`, `observacoes` ⚠️ *(PLURAL, nunca `observacao`)*, `evidencia_url`, `evidencias` (`jsonb` — array de até 5 anexos `{ url, uploaded_at, nome, mime_type }`), `evidencia_uploaded_at`, `created_at`, `updated_at`. Constraint única `(auditoria_id, pergunta_id)` e triggers bidirecionais (`050`, `051`).
 6. **`pendencias`**: `id`, `propriedade_id`, `auditoria_id`, `titulo`, `descricao`, `status` (`Pendente` | `Em Análise` | `Resolvida`), `prazo`, `evidencia_url`, `resolucao_descricao`, `motivo_rejeicao`, `criado_por`, `tecnico_id`, `created_at`, `updated_at`.
 7. **`documentos_propriedade`**: Repositório documental por fazenda (`propriedade_id`, `nome`, `categoria`, `arquivo_url`, `uploaded_by`, timestamps).
-8. **`imoveis_car`** (33 colunas geométricas/ambientais) e **`imoveis_sigef`** (16 colunas fundiárias): Bases geográficas PostGIS de Mato Grosso do Sul.
+8. **`imoveis_car`** (33 colunas geométricas/ambientais, ~84,9 mil linhas / 316 MB) e **`imoveis_sigef`** (16 colunas fundiárias, ~84,3 mil linhas / 111 MB): Bases geográficas PostGIS de Mato Grosso do Sul com **8 índices GIN `pg_trgm`** (`052_optimize_gis_trgm_indexes.sql`) para buscas `ILIKE` rápidas sem *Full Table Scan*.
 9. **`spatial_ref_sys`**: Tabela do PostGIS com acesso de API revogado (`047_revoke_api_spatial_ref_sys.sql`).
 
 > **Nota sobre tabelas futuras (`032_etapa1_novas_tabelas_rls.sql`):** As tabelas `prospectos`, `producao_credito`, `grupos_propriedades`, `propriedades_grupos`, `modelos_documentos` e `aceite_termos` existem nas migrations locais, mas **ainda não foram aplicadas no Supabase Cloud**.
 
 ### 3.2. Storage, RPCs e Edge Functions no Cloud
-- **Buckets Storage:** `evidencias` (principal), `documentos-e-midias` (fallback), `auditoria-evidencias` (legado).
+- **Plano & Storage Settings (Supabase Cloud PRO):** **Enable image transformation: `ON`** e **Global file size limit: `10 MB`** (espelhado em `MAX_UPLOAD_FILE_SIZE_MB = 10` em [`evidenceService.ts`](frontend/src/lib/evidenceService.ts) com validação imediata na UI antes do envio).
+- **Buckets Storage:** `evidencias` (principal, com políticas de `INSERT`/`UPDATE`/`SELECT` em `storage.objects`), `documentos-e-midias` (auxiliar; atualmente sem política `INSERT` própria em `storage.objects`), `auditoria-evidencias` (legado).
 - **RPCs Ativas (`SECURITY DEFINER`):** `get_my_role`, `is_active_user`, `check_email_exists`, `check_recovery_eligibility`, `reconciliar_perfil_produtor`, `cadastrar_prospeccao_completa`, `cleanup_duplicate_perfis`, `rls_auto_enable`.
 - **Edge Function Ativa no Cloud:** `send-reset-password` (valida Bearer JWT + `role = 'gestor'` + `status != 'Inativo'` antes de emitir `action_link` via `auth.admin.generateLink`). Funções apenas locais em `supabase/functions/`: `invite-user`, `send-interest-email`, `upload-to-gdrive`.
 

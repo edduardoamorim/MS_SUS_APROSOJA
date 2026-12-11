@@ -1,6 +1,13 @@
 import { normalizePerguntaId } from '../constants/rtrsMapping';
 import { supabase, supabaseUrl, supabaseAnonKey } from '../lib/supabase';
-import { extractEvidenceList, MAX_EVIDENCES_PER_CRITERION, type EvidenceAttachment } from '../lib/evidenceService';
+import {
+  extractEvidenceList,
+  MAX_EVIDENCES_PER_CRITERION,
+  MAX_UPLOAD_FILE_SIZE_BYTES,
+  getFileTooLargeMessage,
+  isPayloadTooLargeError,
+  type EvidenceAttachment
+} from '../lib/evidenceService';
 import {
   db,
   getPendingJournalItems,
@@ -269,6 +276,13 @@ class SyncEngine {
     safeMime: string,
     storagePath: string
   ): Promise<string> {
+    if (safeBlob.size > MAX_UPLOAD_FILE_SIZE_BYTES) {
+      throw Object.assign(new Error(getFileTooLargeMessage(undefined, safeBlob.size)), {
+        statusCode: 413,
+        code: 'EntityTooLarge'
+      });
+    }
+
     const cleanPath = storagePath.replace(/^evidencias\//, '');
     let lastStorageError: any = null;
 
@@ -306,6 +320,13 @@ class SyncEngine {
       lastStorageError = upEx;
     }
 
+    if (isPayloadTooLargeError(lastStorageError)) {
+      throw Object.assign(new Error(getFileTooLargeMessage(undefined, safeBlob.size)), {
+        statusCode: 413,
+        code: 'EntityTooLarge'
+      });
+    }
+
     if (this.isRlsOrAuthError(lastStorageError)) {
       throw lastStorageError;
     }
@@ -326,6 +347,13 @@ class SyncEngine {
       }
     } catch (secEx: any) {
       lastStorageError = secEx;
+    }
+
+    if (isPayloadTooLargeError(lastStorageError)) {
+      throw Object.assign(new Error(getFileTooLargeMessage(undefined, safeBlob.size)), {
+        statusCode: 413,
+        code: 'EntityTooLarge'
+      });
     }
 
     if (this.isRlsOrAuthError(lastStorageError)) {
@@ -712,6 +740,10 @@ class SyncEngine {
     const journalMap = new Map<string, SyncJournalItem>();
     for (const item of rawJournal) {
       if (!item.auditoria_id || !item.pergunta_id) continue;
+      // Em sincronização automática em segundo plano, não entra em loop infinito com arquivos que excederam 10 MB
+      if (!forceAll && item.status === 'failed' && isPayloadTooLargeError({ message: item.last_error })) {
+        continue;
+      }
       const key = `${item.auditoria_id}_${item.pergunta_id}`;
       if (!journalMap.has(key)) {
         journalMap.set(key, item);
@@ -1451,6 +1483,11 @@ class SyncEngine {
 
             if (!safePayload || safePayload.blob.size === 0) {
               console.warn(`[SYNC ENGINE] Blob indisponível para ${item.auditoria_id}/${canonicalPerguntaId}. Usando evidencia_url existente se válida.`);
+            } else if (safePayload.blob.size > MAX_UPLOAD_FILE_SIZE_BYTES) {
+              throw Object.assign(new Error(getFileTooLargeMessage(item.file_name, safePayload.blob.size)), {
+                statusCode: 413,
+                code: 'EntityTooLarge'
+              });
             } else {
               const { blob: safeBlob, mimeType: safeMime } = safePayload;
               const rawExt = safeMime === 'application/pdf'
@@ -1510,8 +1547,8 @@ class SyncEngine {
                 console.warn('[SYNC ENGINE] Exceção no upload para bucket evidencias:', upEx?.message);
               }
 
-              // 2. Fallback para bucket secundário 'documentos-e-midias'
-              if (!uploadedSuccessfully) {
+              // 2. Fallback para bucket secundário 'documentos-e-midias' (apenas se não for erro 413 EntityTooLarge nem Auth/RLS)
+              if (!uploadedSuccessfully && !isPayloadTooLargeError(lastStorageError) && !this.isRlsOrAuthError(lastStorageError)) {
                 try {
                   const secRes = await supabase.storage
                     .from('documentos-e-midias')
@@ -1533,8 +1570,14 @@ class SyncEngine {
                 }
               }
 
-              // 3. Se ambos os buckets falharem, verifica se foi erro de Auth/RLS ou queda física de internet antes de usar fallback DataURL Base64
+              // 3. Se ambos os buckets falharem, verifica se foi 413/Auth/RLS ou queda física de internet antes de usar fallback DataURL Base64
               if (!uploadedSuccessfully) {
+                if (isPayloadTooLargeError(lastStorageError)) {
+                  throw Object.assign(new Error(getFileTooLargeMessage(item.file_name, safeBlob.size)), {
+                    statusCode: 413,
+                    code: 'EntityTooLarge'
+                  });
+                }
                 if (this.isRlsOrAuthError(lastStorageError)) {
                   throw lastStorageError;
                 }
@@ -1900,6 +1943,19 @@ class SyncEngine {
           drainedCount++;
           console.groupEnd();
         } catch (itemErr: any) {
+          if (isPayloadTooLargeError(itemErr)) {
+            const tooLargeMsg = itemErr?.message || getFileTooLargeMessage(item.file_name);
+            errorCount++;
+            console.warn(`[SYNC ENGINE] Arquivo excede o limite de upload [${item.auditoria_id}, ${item.pergunta_id}]:`, tooLargeMsg);
+            await markJournalItemStatus(item.auditoria_id, item.pergunta_id, 'failed', tooLargeMsg);
+            this._progress = {
+              ...this._progress,
+              errorMessage: tooLargeMsg
+            };
+            console.groupEnd();
+            continue;
+          }
+
           if (this.isRlsOrAuthError(itemErr)) {
             console.warn('[SYNC ENGINE] Erro de autenticação/RLS no item do journal. Mantendo como pending e pausando ciclo.');
             await markJournalItemStatus(item.auditoria_id, item.pergunta_id, 'pending');
@@ -2022,6 +2078,16 @@ class SyncEngine {
             tipoMime: file.file_type || 'image/jpeg'
           });
 
+          if (blobSize > MAX_UPLOAD_FILE_SIZE_BYTES) {
+            const tooLargeMsg = getFileTooLargeMessage(file.file_name, blobSize);
+            console.warn(`[SYNC ENGINE] Arquivo #${file.id} excede limite de 10 MB. Isolando na DLQ:`, tooLargeMsg);
+            await markFileDeadLetter(file.id, tooLargeMsg, 413);
+            this._progress = { ...this._progress, errorMessage: tooLargeMsg };
+            errorCount++;
+            console.groupEnd();
+            continue;
+          }
+
           // Upload no bucket designado com proteção de try/catch contra exceções de fetch/rede
           let upErr: any = null;
           if (publicUrl) {
@@ -2085,6 +2151,14 @@ class SyncEngine {
               .getPublicUrl(file.storage_path);
             publicUrl = data?.publicUrl || '';
             console.log(`[SYNC ENGINE] Upload no bucket principal '${file.bucket}' concluído com sucesso:`, publicUrl);
+          } else if (isPayloadTooLargeError(finalUpErr)) {
+            const tooLargeMsg = getFileTooLargeMessage(file.file_name, blobSize);
+            console.warn(`[SYNC ENGINE] Arquivo #${file.id} rejeitado com 413 EntityTooLarge. Isolando na DLQ:`, tooLargeMsg);
+            await markFileDeadLetter(file.id, tooLargeMsg, 413);
+            this._progress = { ...this._progress, errorMessage: tooLargeMsg };
+            errorCount++;
+            console.groupEnd();
+            continue;
           } else {
             console.warn(`[SYNC ENGINE] Falha no upload do bucket principal '${file.bucket}': ${finalUpErr.message || JSON.stringify(finalUpErr)}`);
 
@@ -2359,6 +2433,8 @@ class SyncEngine {
         const hasDeadLetter = counts.deadLetter > 0;
         const msg = hadPhysicalNetworkFailure
           ? 'Oscilação de conexão. Itens restantes serão reenviados automaticamente.'
+          : this._progress.errorMessage && isPayloadTooLargeError({ message: this._progress.errorMessage })
+          ? this._progress.errorMessage
           : hasDeadLetter
           ? `${counts.deadLetter} item(ns) com pendência de validação/dados.`
           : `${errorCount} item(ns) aguardando nova tentativa.`;

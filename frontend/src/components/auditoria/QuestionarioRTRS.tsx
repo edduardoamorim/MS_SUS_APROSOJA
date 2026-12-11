@@ -12,7 +12,18 @@ import { useSync } from '../../context/SyncContext';
 import { syncEngine } from '../../services/syncEngine';
 import { recordAuditChange, bulkRecordAuditChanges, removeJournalItem, removeSingleEvidenceLocally, generateUUID, notifyOutboxChange, enqueueMutation, bulkEnqueueMutations, enqueueFile, removeEvidenceLocally, db, updateCachedAuditoria, getCachedReadData, cacheReadData, getAllCachedPerguntas, bulkSavePerguntas, getCachedRespostasByAuditoria, bulkSaveRespostas, type CachedPergunta, type PendingJournalAttachment } from '../../lib/offlineDb';
 import { seedDefaultRTRSQuestions } from '../../services/precacheService';
-import { cleanEvidenceUrl, resolveEvidenceUrlAsync, isPdfEvidence, extractEvidenceList, MAX_EVIDENCES_PER_CRITERION, type EvidenceAttachment } from '../../lib/evidenceService';
+import {
+  cleanEvidenceUrl,
+  resolveEvidenceUrlAsync,
+  isPdfEvidence,
+  extractEvidenceList,
+  MAX_EVIDENCES_PER_CRITERION,
+  MAX_UPLOAD_FILE_SIZE_BYTES,
+  MAX_UPLOAD_FILE_SIZE_MB,
+  getFileTooLargeMessage,
+  isPayloadTooLargeError,
+  type EvidenceAttachment
+} from '../../lib/evidenceService';
 import { resolveMunicipioFromCarOrName } from '../../lib/geoUtils';
 import { resolveFarmEtapa, persistFarmEtapa } from '../../lib/etapaUtils';
 
@@ -107,6 +118,10 @@ export default function QuestionarioRTRS({
   const [hasUnsavedCriteriaAfterSubmit, setHasUnsavedCriteriaAfterSubmit] = useState(false);
   const [ajustesGestor, setAjustesGestor] = useState<any[]>([]);
   const [savingFicha, setSavingFicha] = useState(false);
+  const loadedPropCodesRef = useRef<{ codigo_car: string; codigo_sigef: string }>({
+    codigo_car: (propriedadeData?.codigo_car || '').trim(),
+    codigo_sigef: (propriedadeData?.matricula || propriedadeData?.codigo_sigef || '').trim()
+  });
 
   // Estado da Aba 3: Ficha da Fazenda & Produtor
   const [fichaForm, setFichaForm] = useState({
@@ -1475,6 +1490,15 @@ export default function QuestionarioRTRS({
 
       for (let idx = 0; idx < filesToProcess.length; idx++) {
         const file = filesToProcess[idx];
+        const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const isImageFile = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'].includes(rawExt);
+
+        // Valida tamanho antes de processar arquivos não-imagem (ex.: PDFs grandes) para não travar a fila offline
+        if (!isImageFile && file.size > MAX_UPLOAD_FILE_SIZE_BYTES) {
+          warning(getFileTooLargeMessage(file.name, file.size));
+          continue;
+        }
+
         let rawMemoryBlob: Blob | null = null;
         try {
           const buf = await file.arrayBuffer();
@@ -1482,9 +1506,6 @@ export default function QuestionarioRTRS({
             rawMemoryBlob = new Blob([buf], { type: file.type || 'image/jpeg' });
           }
         } catch {}
-
-        const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
-        const isImageFile = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'].includes(rawExt);
 
         let previewUrl = '';
         if (isImageFile || file.type === 'application/pdf' || rawExt === 'pdf') {
@@ -1514,6 +1535,11 @@ export default function QuestionarioRTRS({
           }
         }
 
+        if (safeUploadBlob.size > MAX_UPLOAD_FILE_SIZE_BYTES) {
+          warning(getFileTooLargeMessage(file.name, safeUploadBlob.size));
+          continue;
+        }
+
         const fileName = `evidencia_${auditIdToUse || 'temp'}_${canonicalId}_${Date.now()}_${idx}.${finalExt}`;
         preparedItems.push({
           attachmentId: generateUUID(),
@@ -1523,6 +1549,10 @@ export default function QuestionarioRTRS({
           finalMime,
           previewUrl
         });
+      }
+
+      if (preparedItems.length === 0) {
+        return;
       }
 
       const newPreviewAttachments: EvidenceAttachment[] = preparedItems.map((pi) => ({
@@ -1631,6 +1661,9 @@ export default function QuestionarioRTRS({
             if (!upRes.error) {
               const { data: pubData } = supabase.storage.from('evidencias').getPublicUrl(pi.filePath);
               finalRemoteUrl = pubData?.publicUrl || '';
+            } else if (isPayloadTooLargeError(upRes.error)) {
+              error(getFileTooLargeMessage(pi.fileName, pi.safeUploadBlob.size));
+              continue;
             } else {
               const secRes = await supabase.storage
                 .from('documentos-e-midias')
@@ -2614,6 +2647,10 @@ export default function QuestionarioRTRS({
             if (localAud.status) setCurrentAuditoriaStatus(localAud.status);
             const lp = localAud.propriedades as any;
             if (lp) {
+              loadedPropCodesRef.current = {
+                codigo_car: (lp.codigo_car || '').trim(),
+                codigo_sigef: (lp.codigo_sigef || lp.matricula || '').trim()
+              };
               setFichaForm(prev => ({
                 ...prev,
                 nome_fazenda: lp.nome_fazenda || prev.nome_fazenda,
@@ -2674,6 +2711,12 @@ export default function QuestionarioRTRS({
             setProducerOnboarding(prodRow);
           }
           if (propRow || prodRow) {
+            if (propRow) {
+              loadedPropCodesRef.current = {
+                codigo_car: (propRow.codigo_car || '').trim(),
+                codigo_sigef: (propRow.codigo_sigef || propRow.matricula || '').trim()
+              };
+            }
             // Extrair centroide de geom se latitude/longitude não estiverem explícitos
             let latStr = propRow?.latitude ? String(propRow.latitude) : '';
             let lngStr = propRow?.longitude ? String(propRow.longitude) : '';
@@ -2782,34 +2825,96 @@ export default function QuestionarioRTRS({
 
       // 3. Sincronizar com o Supabase
       if (isDeviceOnline && targetPropId && !targetPropId.startsWith('mock-')) {
+        const nextCar = fichaForm.codigo_car.trim();
+        const nextSigef = fichaForm.matricula.trim();
+        const codesChanged =
+          nextCar !== loadedPropCodesRef.current.codigo_car ||
+          nextSigef !== loadedPropCodesRef.current.codigo_sigef;
+
         const corePropPayload: any = {
           nome_fazenda: fichaForm.nome_fazenda.trim() || propriedadeNome,
           nome_produtor: fichaForm.nome_produtor.trim() || 'Produtor Rural',
           municipio: fichaForm.municipio.trim() || 'Mato Grosso do Sul, MS',
-          codigo_car: fichaForm.codigo_car.trim() || null,
-          codigo_sigef: fichaForm.matricula.trim() || null,
+          codigo_car: nextCar || null,
+          codigo_sigef: nextSigef || null,
           area_soja_ha: fichaForm.area_soja_ha ? parseFloat(fichaForm.area_soja_ha) : null,
+          ...(codesChanged ? { geom: null } : {}),
           ...(modo !== 'autoavaliacao' ? { etapa: fichaForm.etapa } : {}),
           updated_at: nowIso
         };
 
-        const { error: propUpdErr } = await supabase
+        const { data: updatedProp, error: propUpdErr } = await supabase
           .from('propriedades')
           .update(corePropPayload)
-          .eq('id', targetPropId);
+          .eq('id', targetPropId)
+          .select('codigo_car, codigo_sigef, municipio, geom')
+          .maybeSingle();
+
+        let resolvedProp = updatedProp;
 
         if (propUpdErr) {
           // Fallback mínimo garantido
-          await supabase
+          const { data: fallbackProp } = await supabase
             .from('propriedades')
             .update({
               nome_fazenda: corePropPayload.nome_fazenda,
               nome_produtor: corePropPayload.nome_produtor,
               municipio: corePropPayload.municipio,
               codigo_car: corePropPayload.codigo_car,
+              ...(codesChanged ? { geom: null } : {}),
               updated_at: nowIso
             })
-            .eq('id', targetPropId);
+            .eq('id', targetPropId)
+            .select('codigo_car, codigo_sigef, municipio, geom')
+            .maybeSingle();
+          resolvedProp = fallbackProp;
+        }
+
+        if (resolvedProp) {
+          const resolvedCar = resolvedProp.codigo_car ?? nextCar;
+          const resolvedSigef = resolvedProp.codigo_sigef ?? nextSigef;
+          const resolvedMunicipio = resolvedProp.municipio || fichaForm.municipio;
+
+          let latStr = fichaForm.latitude;
+          let lngStr = fichaForm.longitude;
+          if (resolvedProp.geom) {
+            try {
+              const g = typeof resolvedProp.geom === 'string' ? JSON.parse(resolvedProp.geom) : resolvedProp.geom;
+              if (g?.type === 'Point' && Array.isArray(g.coordinates)) {
+                lngStr = String(Number(g.coordinates[0]).toFixed(6));
+                latStr = String(Number(g.coordinates[1]).toFixed(6));
+              } else if (g?.type === 'Polygon' && Array.isArray(g.coordinates?.[0]?.[0])) {
+                lngStr = String(Number(g.coordinates[0][0][0]).toFixed(6));
+                latStr = String(Number(g.coordinates[0][0][1]).toFixed(6));
+              } else if (g?.type === 'MultiPolygon' && Array.isArray(g.coordinates?.[0]?.[0]?.[0])) {
+                lngStr = String(Number(g.coordinates[0][0][0][0]).toFixed(6));
+                latStr = String(Number(g.coordinates[0][0][0][1]).toFixed(6));
+              }
+            } catch {}
+          }
+
+          const updatedFicha = {
+            ...fichaForm,
+            codigo_car: resolvedCar || '',
+            matricula: resolvedSigef || '',
+            municipio: resolvedMunicipio,
+            latitude: latStr,
+            longitude: lngStr
+          };
+          setFichaForm(updatedFicha);
+          loadedPropCodesRef.current = {
+            codigo_car: (resolvedCar || '').trim(),
+            codigo_sigef: (resolvedSigef || '').trim()
+          };
+          try {
+            localStorage.setItem(`ms_ficha_fazenda_${targetPropId}`, JSON.stringify(updatedFicha));
+          } catch {}
+        }
+
+        if (codesChanged) {
+          try {
+            await db.read_cache.where('key').startsWith('tecnico_map_geojson_').delete();
+          } catch {}
         }
 
         // Atualizar etapa na auditoria apenas para fluxo técnico/gestor
@@ -3189,6 +3294,7 @@ export default function QuestionarioRTRS({
                       value={fichaForm.codigo_car}
                       onChange={e => setFichaForm(prev => ({ ...prev, codigo_car: e.target.value }))}
                       placeholder="MS-500..."
+                      maxLength={60}
                       className="w-full px-3 py-2 bg-slate-50/70 focus:bg-white border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none transition-all"
                     />
                   </div>
@@ -3890,8 +3996,8 @@ export default function QuestionarioRTRS({
                                     <Camera className="w-4 h-4 text-emerald-600 shrink-0" />
                                     <span>
                                       {evidenciasList.length === 0
-                                        ? (modo === 'autoavaliacao' ? 'Enviar Evidências (PNG, JPEG ou PDF)' : 'Tirar Foto / Enviar Evidências (até 5)')
-                                        : `+ Adicionar anexo (${evidenciasList.length}/${MAX_EVIDENCES_PER_CRITERION})`}
+                                        ? (modo === 'autoavaliacao' ? `Enviar Evidências (PNG, JPEG ou PDF • máx. ${MAX_UPLOAD_FILE_SIZE_MB} MB)` : `Tirar Foto / Enviar Evidências (até 5 • máx. ${MAX_UPLOAD_FILE_SIZE_MB} MB)`)
+                                        : `+ Adicionar anexo (${evidenciasList.length}/${MAX_EVIDENCES_PER_CRITERION} • máx. ${MAX_UPLOAD_FILE_SIZE_MB} MB)`}
                                     </span>
                                   </button>
                                 )}

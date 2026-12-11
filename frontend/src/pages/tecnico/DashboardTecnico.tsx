@@ -58,10 +58,8 @@ export function isTechnicianMatch(tecId: string | null | undefined, user: any): 
   if (userId && tecId === userId) return true;
   if (tecId === 'tec-patricia-01' && userEmail.includes('analistacampo1')) return true;
   if (tecId === 'tec-alexandre-02' && userEmail.includes('analistacampo2')) return true;
-  if (tecId === 'tec-vistoriador-03' && userEmail.includes('tecnico@ms')) return true;
   if (userEmail.includes('analistacampo1') && tecId === 'b02f1f87-b998-4f4f-a66b-e169b28c0df5') return true;
   if (userEmail.includes('analistacampo2') && tecId === 'cf4ebd0f-f933-4853-8adc-3a65da55ec6d') return true;
-  if (userEmail.includes('tecnico@ms') && tecId === 'bb03c918-ed79-479c-87bf-c8f65a95ac2c') return true;
   return false;
 }
 
@@ -660,60 +658,18 @@ export default function DashboardTecnico() {
   });
   const [pendenciasReviewByProp, setPendenciasReviewByProp] = useState<Record<string, number>>({});
 
-  // Mock fallbacks if no database entries exist
-  const [mockAuditorias, setMockAuditorias] = useState<any[]>([
-    {
-      id: 'mock-1',
-      data_agendamento: new Date().toISOString(),
-      status: 'Visita de Campo',
-      propriedade_id: 'mock-prop-1',
-      propriedades: {
-        id: 'mock-prop-1',
-        nome_fazenda: 'Fazenda Sol Nascente',
-        nome_produtor: 'Pedro Souza',
-        codigo_car: 'MS-5000000-AAAA.BBBB.CCCC.DDDD'
-      }
-    },
-    {
-      id: 'mock-2',
-      data_agendamento: new Date().toISOString(),
-      status: 'Acompanhamento',
-      propriedade_id: 'mock-prop-2',
-      propriedades: {
-        id: 'mock-prop-2',
-        nome_fazenda: 'Fazenda Terra Viva (Acompanhamento)',
-        nome_produtor: 'Maria Oliveira',
-        codigo_car: 'MS-6000000-EEEE.FFFF.GGGG.HHHH'
-      }
-    }
-  ]);
-
-  const [mockPendencias, setMockPendencias] = useState<any[]>([
-    {
-      id: 'mock-pend-1',
-      propriedade_id: 'mock-prop-1',
-      titulo: 'Retificar CAR (Cadastro Ambiental Rural)',
-      descricao: 'Há uma sobreposição apontada no mapa que precisa ser corrigida.',
-      status: 'Pendente',
-      prazo: '2026-07-15'
-    },
-    {
-      id: 'mock-pend-2',
-      propriedade_id: 'mock-prop-2',
-      titulo: 'Comprovante de Equipamento de Proteção Individual (EPI)',
-      descricao: 'Apresentar recibos de entrega dos EPIs assinados pelos funcionários de campo.',
-      status: 'Pendente',
-      prazo: '2026-07-20',
-      tecnico_responsavel_id: 'mock-tecnico'
-    }
-  ]);
-
   useEffect(() => {
     let active = true;
     if (user?.id) {
       getCachedReadData(`tecnico_map_geojson_${user.id}`).then((cached: any) => {
         if (!active) return;
-        if (cached && cached.type === 'FeatureCollection' && Array.isArray(cached.features) && cached.features.length > 0) {
+        if (
+          cached &&
+          cached.type === 'FeatureCollection' &&
+          Array.isArray(cached.features) &&
+          cached.features.length > 0 &&
+          cached.features.every((f: any) => typeof f?.properties?.hasGeometry === 'boolean')
+        ) {
           setFarmsData(prev => (prev.features.length > 0 ? prev : cached));
           setLoadingMap(false);
         }
@@ -1089,14 +1045,16 @@ export default function DashboardTecnico() {
             geom = { type: 'Polygon', coordinates: geom.coordinates[0] || [] };
           }
 
-          // Passo 6: Fallback de centroide para o mapa se continuar nulo
-          if (!geom || typeof geom !== 'object' || !geom.type || !geom.coordinates) {
-            const latBase = -20.4 - (index * 0.15);
-            const lngBase = -54.6 - (index * 0.15);
-            geom = {
-              type: 'Polygon',
-              coordinates: [[[lngBase, latBase], [lngBase + 0.05, latBase], [lngBase + 0.05, latBase - 0.05], [lngBase, latBase - 0.05], [lngBase, latBase]]]
-            };
+          // Passo 6: Sem geometria válida — não gerar polígono falso; marcar hasGeometry: false
+          const hasRealGeometry = Boolean(
+            geom &&
+            typeof geom === 'object' &&
+            geom.type &&
+            Array.isArray(geom.coordinates) &&
+            geom.coordinates.length > 0
+          );
+          if (!hasRealGeometry) {
+            geom = null;
           }
 
           let resolvedMunicipio = p.municipio;
@@ -1153,12 +1111,13 @@ export default function DashboardTecnico() {
               tecnico_id: tecId,
               color: featureColor,
               isMine: isMineFarm,
+              hasGeometry: hasRealGeometry,
               status: auditStatus,
               produtor: p.nome_produtor || 'Produtor Rural',
               ultima_alteracao_at: ultima_alteracao_at,
               data_agendamento: latestAudit?.data_agendamento || null
             },
-            geometry: geom
+            geometry: hasRealGeometry ? geom : (null as any)
           };
         })
       );
@@ -2005,11 +1964,9 @@ export default function DashboardTecnico() {
           if (user?.id && tecId === user.id) return true;
           if (tecId === 'tec-patricia-01' && userEmail.includes('analistacampo1')) return true;
           if (tecId === 'tec-alexandre-02' && userEmail.includes('analistacampo2')) return true;
-          if (tecId === 'tec-vistoriador-03' && userEmail.includes('tecnico@ms')) return true;
           if (userEmail.includes('analistacampo1') && tecId === 'b02f1f87-b998-4f4f-a66b-e169b28c0df5') return true;
           if (userEmail.includes('analistacampo2') && tecId === 'cf4ebd0f-f933-4853-8adc-3a65da55ec6d') return true;
-          if (userEmail.includes('tecnico@ms') && tecId === 'bb03c918-ed79-479c-87bf-c8f65a95ac2c') return true;
-          return true; // No modo offline ou testes, garante visibilidade de todas
+          return true; // No modo offline, garante visibilidade das propriedades sincronizadas
         });
 
         // PROTEÇÃO CONTRA SOBRESCRITA POR ARRAY VAZIO:
@@ -2025,10 +1982,8 @@ export default function DashboardTecnico() {
             if (user?.id && tecId === user.id) return true;
             if (tecId === 'tec-patricia-01' && userEmail.includes('analistacampo1')) return true;
             if (tecId === 'tec-alexandre-02' && userEmail.includes('analistacampo2')) return true;
-            if (tecId === 'tec-vistoriador-03' && userEmail.includes('tecnico@ms')) return true;
             if (userEmail.includes('analistacampo1') && tecId === 'b02f1f87-b998-4f4f-a66b-e169b28c0df5') return true;
-            if (userEmail.includes('analistacampo2') && tecId === 'cf4ebd0f-f933-4853-8adc-3a65da55ec6d') return true;
-            if (userEmail.includes('tecnico@ms') && tecId === 'bb03c918-ed79-479c-87bf-c8f65a95ac2c') return true;
+            if (tecId === 'cf4ebd0f-f933-4853-8adc-3a65da55ec6d' && userEmail.includes('analistacampo2')) return true;
             return true;
           });
           setAuditorias(filteredReconciled);
@@ -2149,7 +2104,7 @@ export default function DashboardTecnico() {
 
   const filteredFarmsGeoJSON: FeatureCollection = useMemo(() => ({
     type: 'FeatureCollection',
-    features: filteredFarms
+    features: filteredFarms.filter(f => f.properties?.hasGeometry !== false && Boolean(f.geometry))
   }), [filteredFarms]);
 
   const filteredDocs = useMemo(() => {
@@ -2386,7 +2341,7 @@ export default function DashboardTecnico() {
                     <div
                       key={props.id}
                       onClick={() => setSelectedFarmId(isSelected ? null : props.id)}
-                      className={`relative group cursor-pointer rounded-xl border transition-all duration-200 overflow-hidden animate-fade-in-up ${
+                      className={`relative group cursor-pointer rounded-xl border transition-all duration-300 ease-out overflow-hidden animate-fade-in-up ${
                         isSelected
                           ? 'border-primary bg-primary/5 shadow-lg ring-2 ring-primary/20'
                           : 'border-border bg-card hover:border-primary/30 hover:shadow-md hover:-translate-y-0.5'
@@ -2419,6 +2374,30 @@ export default function DashboardTecnico() {
                             </p>
                             {props.produtor && (
                               <p className="text-[10px] text-muted-foreground mt-0.5">Produtor: {props.produtor}</p>
+                            )}
+                            {props.hasGeometry === false && (
+                              <div className="mt-2 flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                                  Polígono pendente
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const targetAudit =
+                                      auditorias.find(a => a.propriedade_id === props.id) ||
+                                      allAuditorias.find(a => a.propriedade_id === props.id);
+                                    if (targetAudit) {
+                                      handleStartAuditoria(targetAudit, 'ficha');
+                                    } else {
+                                      warning('Nenhuma auditoria vinculada a esta propriedade ainda.');
+                                    }
+                                  }}
+                                  className="text-[10px] font-bold text-primary hover:underline cursor-pointer"
+                                >
+                                  Vincular CAR/SIGEF na Ficha
+                                </button>
+                              </div>
                             )}
                           </div>
                           <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap ${statusBadge}`}>
@@ -2517,7 +2496,7 @@ export default function DashboardTecnico() {
                 farms={filteredFarmsGeoJSON}
                 farmsData={filteredFarmsGeoJSON}
                 selectedFarmId={selectedFarmId}
-                onSelectFarm={setSelectedFarmId}
+                onSelectFarm={(id) => setSelectedFarmId(prev => prev === id ? null : id)}
                 activeTab={activeTab}
               />
             </div>
@@ -2826,7 +2805,7 @@ export default function DashboardTecnico() {
         <ModalErrorBoundary onClose={() => { showQuestionarioRef.current = false; setShowQuestionario(false); setSelectedAuditForDetail(null); }}>
           <QuestionarioRTRS 
             modo="auditoria"
-            propriedadeNome={activeAuditoria.propriedades?.nome_fazenda || "Fazenda Sol Nascente"}
+            propriedadeNome={activeAuditoria.propriedades?.nome_fazenda || "Propriedade Rural"}
             onClose={() => {
               showQuestionarioRef.current = false;
               setShowQuestionario(false);
@@ -2860,8 +2839,6 @@ export default function DashboardTecnico() {
         propriedade={selectedPropForPends}
         role="tecnico"
         currentUserId={user?.id}
-        mockPendencias={mockPendencias}
-        onUpdateMockPendencias={setMockPendencias}
         onPendenciasChanged={(propId, nextList) => {
           const emAnaliseCount = nextList.filter((p) => p.status === 'Em Análise').length;
           setPendenciasReviewByProp((prev) => ({

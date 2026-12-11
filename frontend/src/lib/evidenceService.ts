@@ -3,6 +3,41 @@ import { db } from './offlineDb';
 import { normalizePerguntaId } from '../constants/rtrsMapping';
 
 export const MAX_EVIDENCES_PER_CRITERION = 5;
+export const MAX_UPLOAD_FILE_SIZE_MB = 10;
+export const MAX_UPLOAD_FILE_SIZE_BYTES = MAX_UPLOAD_FILE_SIZE_MB * 1024 * 1024;
+
+export function formatFileSizeMB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+}
+
+export function getFileTooLargeMessage(fileName?: string, bytes?: number): string {
+  if (fileName && typeof bytes === 'number' && bytes > 0) {
+    return `O arquivo "${fileName}" (${formatFileSizeMB(bytes)}) ultrapassa o limite máximo de ${MAX_UPLOAD_FILE_SIZE_MB} MB. Comprima o arquivo ou selecione um menor antes de enviar.`;
+  }
+  if (typeof bytes === 'number' && bytes > 0) {
+    return `O arquivo (${formatFileSizeMB(bytes)}) ultrapassa o limite máximo de ${MAX_UPLOAD_FILE_SIZE_MB} MB. Comprima o arquivo ou selecione um menor antes de enviar.`;
+  }
+  return `O arquivo ultrapassa o limite máximo de ${MAX_UPLOAD_FILE_SIZE_MB} MB permitido pelo servidor. Remova-o e envie uma versão menor ou comprimida.`;
+}
+
+export function isPayloadTooLargeError(err: any): boolean {
+  if (!err) return false;
+  const status = err?.status ?? err?.statusCode;
+  const code = err?.code ? String(err.code) : '';
+  if (status === 413 || String(status) === '413' || code === 'EntityTooLarge') {
+    return true;
+  }
+  const text = [err?.message, err?.error, err?.details]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return (
+    text.includes('exceeded the maximum allowed size') ||
+    text.includes('payload too large') ||
+    text.includes('entitytoolarge') ||
+    text.includes('limite máximo de')
+  );
+}
 
 export interface EvidenceAttachment {
   url: string;

@@ -55,18 +55,22 @@ npm.cmd --prefix frontend run preview
 
 ## 2. Catálogo de Migrations SQL (`supabase/migrations/`)
 
-O diretório [`supabase/migrations/`](../supabase/migrations/) contém **51 arquivos SQL** (numerados de `001` a `049`, incluindo pares `045_*` e `047_*`).
+O diretório [`supabase/migrations/`](../supabase/migrations/) contém **55 arquivos SQL** (numerados de `001` a `053`, incluindo pares `045_*` e `047_*`).
 
 ### 2.1. Estado Atual: Local vs. Supabase Cloud
 
 > **Atenção Operacional:** O banco do Supabase Cloud foi provisionado inicialmente via scripts de setup direto e, a partir de novembro/2026, passou a registrar migrations formais no catálogo `supabase_migrations`. Por isso existem:
-> - **51 arquivos SQL** no repositório local (`001`–`049`).
-> - **5 migrations rastreadas formalmente no Cloud** (verificadas via introspecção MCP):
+> - **55 arquivos SQL** no repositório local (`001`–`053`).
+> - **9 migrations rastreadas formalmente no Cloud** (verificadas via introspecção MCP):
 >   1. `20261104204100_add_rtrs_producer_constraints_and_columns`
 >   2. `20261104211828_add_tecnico_id_column`
 >   3. `20261104211903_fn_cleanup_perfis`
 >   4. `20261126203256_enforce_role_rls_restrictive_policies` (espelha `045_enforce_role_rls_policies.sql`)
 >   5. `20261126210742_password_recovery_rpc` (espelha `049_password_recovery_rpc.sql`)
+>   6. `050_add_evidencia_uploaded_at` (espelha `050_add_evidencia_uploaded_at.sql`)
+>   7. `051_add_evidencias_jsonb` (espelha `051_add_evidencias_jsonb.sql`)
+>   8. `052_optimize_gis_trgm_indexes` (espelha `052_optimize_gis_trgm_indexes.sql`)
+>   9. `053_auto_resolve_propriedades_geom` (espelha `053_auto_resolve_propriedades_geom.sql`)
 > - **Divergência conhecida:** As tabelas planejadas na migration local `032_etapa1_novas_tabelas_rls.sql` (`prospectos`, `producao_credito`, `grupos_propriedades`, `propriedades_grupos`, `modelos_documentos`, `aceite_termos`) **não estão criadas no Supabase Cloud** até o momento.
 
 ### 2.2. Marcos Principais das Migrations Locais
@@ -85,6 +89,9 @@ O diretório [`supabase/migrations/`](../supabase/migrations/) contém **51 arqu
 | `045` (`enforce_role_rls_policies` & `storage_migration_and_cleanup`) | **Blindagem de produção:** 46 políticas `AS RESTRICTIVE`, helpers `get_my_role()` / `is_active_user()`, triggers de proteção de colunas privilegiadas e organização de Storage. |
 | `046` – `047` | Endurecimento do PostGIS (`extensions` schema e revogação de acesso da API a `spatial_ref_sys`). |
 | `048` – `049` | Coluna `interpretacao_nacional` em `perguntas_rtrs` e RPC `check_recovery_eligibility` para recuperação de senha. |
+| `050` – `051` | Colunas `evidencia_uploaded_at` (`timestamptz`) e `evidencias` (`jsonb`, até 5 anexos/critério) com triggers bidirecionais em `respostas_auditoria`. |
+| `052` | Extensão `pg_trgm` e 8 índices GIN trigram em `imoveis_car` e `imoveis_sigef` para eliminar *Full Table Scans* e consumo excessivo de Disk IO. |
+| `053` | Trigger `trg_auto_resolve_propriedade_geom` (`BEFORE INSERT OR UPDATE`) + backfill automático de polígonos oficiais CAR/SIGEF em `public.propriedades`. |
 
 ### 2.3. Seeds do Repositório
 - `supabase/seed.sql`: Dados iniciais básicos para ambiente local.

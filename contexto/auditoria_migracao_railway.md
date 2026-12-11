@@ -332,3 +332,13 @@ A varredura estática em `frontend/src/` identificou **33 arquivos** com depend�
 3. **Construção da API Node/TypeScript:** implementar Auth JWT + Refresh + Reset/Convite SMTP, camada RBAC espelhando todas as regras da Seção 2.3, endpoints REST com GeoJSON (`ST_AsGeoJSON`/`ST_GeomFromGeoJSON`), proxy/signed URLs de Storage, endpoint `/api/ai/*` (Gemini) e `GET /api/health`.
 4. **Adaptação do Frontend (`frontend/`):** trocar `lib/supabase.ts` por `apiClient.ts` nos 33 arquivos, adaptar `syncEngine.ts`, `offlineDb.ts` (v7), `vite.config.ts` (Workbox + proxy dev) e variáveis na Vercel.
 5. **Homologação Paralela & Cutover:** testar em Preview URL da Vercel apontando para Railway (login dos 3 perfis, CAR/SIGEF, offline + sync 2PC, upload/preview e **Exportar PDF** com fotos) antes de apontar a produção (`main`).
+
+---
+
+## 8. Atualizações Pós-Auditoria (Dezembro/2026)
+
+Alterações aplicadas em produção após a auditoria inicial que também devem ser replicadas na migração para Railway:
+- **Migrations `050` e `051` (`public.respostas_auditoria`):** adicionadas colunas `evidencia_uploaded_at (timestamptz)` e `evidencias (jsonb NOT NULL DEFAULT '[]')` com triggers bidirecionais mantendo paridade com `evidencia_url` e suportando até **5 anexos por critério** (`evidenceService.ts`).
+- **Migration `052` (`pg_trgm` em `imoveis_car` e `imoveis_sigef`):** habilitada extensão `pg_trgm` e criados **8 índices GIN trigram** (`gin_trgm_ops`) para eliminar *Full Table Scans* em buscas `ILIKE`.
+- **Supabase Storage (Plano PRO):** `Enable image transformation = ON` e `Global file size limit = 10 MB` (validado no frontend via `MAX_UPLOAD_FILE_SIZE_MB = 10` em `evidenceService.ts` e tratamento explícito de `413` no `syncEngine.ts`).
+- **Offline/UX:** adicionada reconciliação atômica segura (`reconcileCachedAuditorias` / `reconcileCachedPendencias`), bootstrap 0ms de sessão no `AuthContext`, cache de GeoJSON/documentos no `read_cache` e unificação documental em `documentsService.ts`.

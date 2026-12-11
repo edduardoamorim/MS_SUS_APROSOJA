@@ -211,13 +211,9 @@ export default function GestorMapa() {
             geom = { type: 'Polygon', coordinates: geom.coordinates[0] || [] };
           }
 
-          if (!geom || typeof geom !== 'object' || !geom.type || !geom.coordinates) {
-            const latBase = -20.4 - (index * 0.15);
-            const lngBase = -54.6 - (index * 0.15);
-            geom = {
-              type: 'Polygon',
-              coordinates: [[[lngBase, latBase], [lngBase + 0.05, latBase], [lngBase + 0.05, latBase - 0.05], [lngBase, latBase - 0.05], [lngBase, latBase]]]
-            };
+          const hasGeometry = Boolean(geom && typeof geom === 'object' && geom.type && geom.coordinates);
+          if (!hasGeometry) {
+            geom = null;
           }
 
           // Resolução de Município e Etapa pelos utilitários canônicos
@@ -247,9 +243,10 @@ export default function GestorMapa() {
               codigo_car: p.codigo_car || '',
               codigo_sigef: p.codigo_sigef || '',
               origem: origemCalculada,
+              hasGeometry,
               latestAudit: latestAudit || null
             },
-            geometry: geom
+            geometry: (hasGeometry ? geom : null) as any
           };
         })
       );
@@ -297,9 +294,11 @@ export default function GestorMapa() {
     return matchSearch && matchMun && matchStatus && matchEtapa && matchTec && matchOrigem;
   });
 
-  const filteredGeoJSON: FeatureCollection = {
+  const mapGeoJSON: FeatureCollection = {
     type: 'FeatureCollection',
-    features: filteredFeatures
+    features: filteredFeatures.filter(
+      f => f.properties?.hasGeometry !== false && Boolean(f.geometry)
+    )
   };
 
   // Estatísticas Rápidas dos Filtros Ativos
@@ -559,14 +558,21 @@ export default function GestorMapa() {
                               <h4 className="font-bold text-slate-900 text-xs tracking-tight line-clamp-1">{props.nome_fazenda}</h4>
                               <p className="text-[11px] text-slate-500 font-medium">{props.nome_produtor}</p>
                             </div>
-                            <span className={`text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider border shrink-0 ${
-                              props.status === 'Certificada' ? 'bg-emerald-100 text-emerald-800 border-emerald-300' :
-                              props.status === 'Visita de Campo' ? 'bg-blue-100 text-blue-800 border-blue-300' :
-                              props.status === 'Em Análise' ? 'bg-purple-100 text-purple-800 border-purple-300' :
-                              'bg-amber-100 text-amber-800 border-amber-300'
-                            }`}>
-                              {props.status}
-                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {props.hasGeometry === false && (
+                                <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200/80">
+                                  Polígono pendente
+                                </span>
+                              )}
+                              <span className={`text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider border shrink-0 ${
+                                props.status === 'Certificada' ? 'bg-emerald-100 text-emerald-800 border-emerald-300' :
+                                props.status === 'Visita de Campo' ? 'bg-blue-100 text-blue-800 border-blue-300' :
+                                props.status === 'Em Análise' ? 'bg-purple-100 text-purple-800 border-purple-300' :
+                                'bg-amber-100 text-amber-800 border-amber-300'
+                              }`}>
+                                {props.status}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="flex items-center justify-between text-[10px] text-slate-500 font-semibold pt-1 border-t border-slate-200/50">
@@ -611,9 +617,9 @@ export default function GestorMapa() {
           <div className="lg:col-span-2 relative">
             <div className="h-[680px] w-full rounded-2xl overflow-hidden border border-slate-200 shadow-sm relative">
               <MapView 
-                farms={filteredGeoJSON}
-                farmsData={filteredGeoJSON}
-                selectedFarmId={selectedFarmId}
+                farms={mapGeoJSON}
+                farmsData={mapGeoJSON}
+                selectedFarmId={mapGeoJSON.features.some(f => f.properties?.id === selectedFarmId) ? selectedFarmId : null}
                 onSelectFarm={setSelectedFarmId}
                 activeTab="mapa"
               />

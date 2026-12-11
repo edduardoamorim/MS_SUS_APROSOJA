@@ -158,16 +158,20 @@ Sem isso, os e-mails de confirmação de cadastro e **Recuperação de Senha (`/
 ### 5.3. Migrations & Schema Cache
 - Sempre que uma nova migration SQL alterar colunas ou RPCs no Supabase Cloud, aguarde/verifique o recarregamento do schema cache do PostgREST (`NOTIFY pgrst, 'reload schema';`) antes de liberar o novo frontend na Vercel.
 
+### 5.4. Storage → Files → Settings (Plano PRO)
+- **Enable image transformation:** mantido **ON** (otimização de imagens).
+- **Global file size limit:** configurado em **`10 MB`** no painel do Supabase Storage.
+- **Alinhamento no código:** a constante `MAX_UPLOAD_FILE_SIZE_MB` em [`frontend/src/lib/evidenceService.ts`](../frontend/src/lib/evidenceService.ts) está sincronizada em **`10` MB** para avisar o usuário antes do envio e evitar erros `413 EntityTooLarge` na fila offline. Se o limite global for aumentado no painel (ex.: para `25 MB` ou `50 MB`), atualize essa constante no frontend.
+
 ---
 
-## 6. Nota Sobre o Workflow Legado do GitHub Pages
+## 6. Nota Sobre o Workflow do GitHub Pages
 
-O repositório contém o arquivo [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml), que hoje é disparado automaticamente a cada `push` na branch `main` para publicar `frontend/dist` no **GitHub Pages**.
+O repositório contém o arquivo [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) para publicação secundária opcional no **GitHub Pages**.
 
-**Pontos de atenção:**
-- Como a **Vercel** é a hospedagem principal (com suporte nativo a rewrites SPA via `vercel.json`, variáveis de ambiente separadas por ambiente e rollback instantâneo), o workflow do GitHub Pages atua apenas como espelho legado.
-- No estado atual do `.github/workflows/deploy.yml`, as variáveis `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` **não estão mapeadas em `env:`** no YAML; portanto, o build do GitHub Pages sem GitHub Secrets cairá no fallback local (`127.0.0.1:54321`).
-- **Recomendação:** Caso a Vercel seja o único destino oficial de produção, desative o workflow em *GitHub → Actions → Deploy Frontend to GitHub Pages → Disable workflow* (ou altere o gatilho de `push` para `workflow_dispatch` manual) para evitar execuções redundantes ou alertas falsos na aba Actions.
+**Estado atual:**
+- Como a **Vercel** é a hospedagem principal em produção, o gatilho foi ajustado para **`workflow_dispatch` (manual apenas)**, evitando execuções e alertas redundantes a cada `push` na `main`.
+- O workflow está dividido em dois jobs (`build` com Node `22` + `upload-pages-artifact@v3` → `deploy` com `needs: build` + `deploy-pages@v4`), evitando falha de metadados de artefato quando acionado manualmente. Caso deseje build completo do GitHub Pages apontando para o Cloud, configure `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` nos *GitHub Repository Secrets*.
 
 ---
 
@@ -195,3 +199,5 @@ Após a Vercel marcar o deployment como **Ready**:
 | **Usuário no celular continua vendo versão antiga após deploy** | Service Worker PWA antigo ainda ativo na aba aberta. | Fechar todas as abas do PWA e reabrir (o Workbox usa `skipWaiting: true` + `autoUpdate`) ou limpar dados do site em *Application → Storage*. |
 | **Erro `403` ao gerar link de redefinição no Gestor** | Perfil do usuário logado não possui `role = 'gestor'` ou está `Inativo` na tabela `public.perfis`. | Conferir `role` e `status` do gestor em `public.perfis` no Supabase Cloud. |
 | **Mapa abre sem camada base** | Bloqueio de rede corporativa ou falta de `VITE_CARTO_BASEMAPS_KEY` (quando aplicável). | Verificar rede/console e configurar `VITE_CARTO_BASEMAPS_KEY` na Vercel se usar camadas autenticadas. |
+| **Upload rejeitado (`413 EntityTooLarge`) ou aviso de limite de 10 MB** | Arquivo (especialmente PDF sem compressão) maior que o *Global file size limit* (`10 MB`) em *Supabase → Storage → Settings*. | Comprimir o PDF/arquivo para <= `10 MB` ou aumentar o *Global file size limit* no painel do Supabase e atualizar `MAX_UPLOAD_FILE_SIZE_MB` em `evidenceService.ts`. |
+| **Alerta de `Disk IO Budget` no Supabase** | Consultas `ILIKE` sem índice trigram em `imoveis_car` (316 MB) / `imoveis_sigef` (111 MB). | Garantir aplicação da migration `052_optimize_gis_trgm_indexes.sql` (`pg_trgm` + índices GIN) e uso de `.eq` exato no fallback de geometrias. |

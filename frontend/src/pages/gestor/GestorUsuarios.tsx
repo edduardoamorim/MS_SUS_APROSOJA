@@ -619,7 +619,7 @@ export default function GestorUsuarios() {
               value={formData.nome}
               onChange={e => setFormData({...formData, nome: e.target.value})}
               className="w-full px-3 py-2 bg-background border border-input rounded-md focus:ring-2 focus:ring-primary focus:border-transparent text-sm"
-              placeholder="Ex: Edward Amorim"
+              placeholder="Ex: João da Silva"
             />
           </div>
           <div className="space-y-2">
@@ -630,7 +630,7 @@ export default function GestorUsuarios() {
               value={formData.email}
               onChange={e => setFormData({...formData, email: e.target.value})}
               className="w-full px-3 py-2 bg-background border border-input rounded-md focus:ring-2 focus:ring-primary focus:border-transparent text-sm"
-              placeholder="Ex: edward@aprosojams.org.br"
+              placeholder="Ex: usuario@aprosojams.org.br"
             />
           </div>
           <div className="space-y-2">
