@@ -50,6 +50,18 @@ export function getCanonicalCrit(item: any): string {
   return normalizePerguntaId(item.id) || item.nome || '';
 }
 
+// Helper unificado estrito para verificar se a fazenda pertence ao técnico logado (usado no filtro "Minhas Fazendas")
+export function isFarmAssignedToUser(tecId: string | null | undefined, user: any): boolean {
+  if (!tecId || !user?.id) return false;
+  if (tecId === user.id) return true;
+  const userEmail = (user?.email || '').toLowerCase();
+  if (tecId === 'tec-patricia-01' && userEmail.includes('analistacampo1')) return true;
+  if (tecId === 'tec-alexandre-02' && userEmail.includes('analistacampo2')) return true;
+  if (userEmail.includes('analistacampo1') && tecId === 'b02f1f87-b998-4f4f-a66b-e169b28c0df5') return true;
+  if (userEmail.includes('analistacampo2') && tecId === 'cf4ebd0f-f933-4853-8adc-3a65da55ec6d') return true;
+  return false;
+}
+
 // Helper unificado para associação de técnico responsável
 export function isTechnicianMatch(tecId: string | null | undefined, user: any): boolean {
   if (!tecId) return true;
@@ -587,6 +599,7 @@ export default function DashboardTecnico() {
   const [searchQuery, setSearchQuery] = useState('');
   const [allAuditorias, setAllAuditorias] = useState<any[]>([]);
   const [filterMode, setFilterMode] = useState<'minhas' | 'todas'>('minhas');
+  const [mapResetNonce, setMapResetNonce] = useState(0);
   const [allTechnicians, setAllTechnicians] = useState<any[]>([]);
 
   // Pendencies States
@@ -677,7 +690,7 @@ export default function DashboardTecnico() {
     }
     fetchAudits();
     fetchAuxiliaryData();
-    fetchCollaborativeMapData();
+    fetchCollaborativeMapData(Boolean(user?.id && lastMapFetchUserIdRef.current !== user.id));
     return () => { active = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
@@ -857,7 +870,7 @@ export default function DashboardTecnico() {
       try {
         const { data: pData, error: pErr } = await supabase
           .from('propriedades')
-          .select('id, nome_fazenda, nome_produtor, codigo_car, codigo_sigef, municipio, geom, produtor_id, created_at, updated_at')
+          .select('id, nome_fazenda, nome_produtor, codigo_car, codigo_sigef, municipio, geom, produtor_id, tecnico_id, created_at, updated_at')
           .order('updated_at', { ascending: false, nullsFirst: false });
         if (!pErr && pData && pData.length > 0) {
           propsList = pData;
@@ -945,12 +958,9 @@ export default function DashboardTecnico() {
         allProps.map(async (p: any, index: number) => {
           const propAudits = (auds || []).filter((a: any) => a.propriedade_id === p.id);
           const latestAudit = propAudits[0];
-          const tecId = latestAudit?.tecnico_responsavel_id || null;
+          const tecId = latestAudit?.tecnico_responsavel_id || p.tecnico_id || null;
           const tecName = tecId ? (tecMap[tecId] || 'Técnico Atribuído') : 'Sem técnico';
           const auditStatus = latestAudit?.status || 'Autoavaliação';
-
-          // A fazenda é visível no portal do técnico
-          const isMine = true;
 
           // Calcular carimbo de última alteração composto blindado
           const ultima_alteracao_at = computeCompositeUltimaAlteracao({
@@ -982,14 +992,13 @@ export default function DashboardTecnico() {
             }
           }
 
-          // Passo 2: Validar GeoJSON
-          if (geom && typeof geom === 'object' && (!geom.type || !geom.coordinates)) {
+          // Passo 2: Validar GeoJSON (preservando Polygon, MultiPolygon e Point completos)
+          if (
+            geom &&
+            typeof geom === 'object' &&
+            (!geom.type || !Array.isArray(geom.coordinates) || geom.coordinates.length === 0)
+          ) {
             geom = null;
-          }
-
-          // Passo 3: MultiPolygon → Polygon
-          if (geom && geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
-            geom = { type: 'Polygon', coordinates: geom.coordinates[0] || [] };
           }
 
           // Passo 4: Buscar no banco geoespacial de backup (se a geometria for nula)
@@ -1098,8 +1107,7 @@ export default function DashboardTecnico() {
           const finalMunicipio = formatMunicipioName(resolvedMunicipio);
 
           const featureColor = tecId ? getTechnicianColor(tecName, index) : '#94a3b8';
-          const isOfflineMap = typeof navigator !== 'undefined' && !navigator.onLine;
-          const isMineFarm = isOfflineMap ? true : (tecId ? (user?.id ? tecId === user.id : true) : true);
+          const isMineFarm = isFarmAssignedToUser(tecId, user);
 
           return {
             type: 'Feature' as const,
@@ -2086,18 +2094,25 @@ export default function DashboardTecnico() {
     }
   };
 
-  const isOfflineFilter = typeof navigator !== 'undefined' && !navigator.onLine;
+  const minhasFarmsCount = useMemo(
+    () => farmsData.features.filter(f => isFarmAssignedToUser(f.properties?.tecnico_id, user)).length,
+    [farmsData, user]
+  );
+  const todasFarmsCount = farmsData.features.length;
+
   const filteredFarms = useMemo(() => {
-    const query = searchQuery.toLowerCase();
+    const query = searchQuery.trim().toLowerCase();
     return farmsData.features.filter(f => {
-      const matchSearch = (f.properties?.name || '').toLowerCase().includes(query) ||
+      const matchSearch = !query ||
+        (f.properties?.name || '').toLowerCase().includes(query) ||
         (f.properties?.municipio || '').toLowerCase().includes(query) ||
         (f.properties?.tecnico_nome || '').toLowerCase().includes(query) ||
         (f.properties?.produtor || '').toLowerCase().includes(query);
-      const matchFilter = filterMode === 'todas' || f.properties?.isMine || isOfflineFilter;
+      const isMineNow = isFarmAssignedToUser(f.properties?.tecnico_id, user);
+      const matchFilter = filterMode === 'todas' || isMineNow;
       return matchSearch && matchFilter;
     });
-  }, [farmsData, searchQuery, filterMode, isOfflineFilter]);
+  }, [farmsData, searchQuery, filterMode, user]);
 
   const techColorMap: Record<string, string> = {};
   allTechnicians.forEach((t, i) => { techColorMap[t.id] = getTechnicianColor(t.nome, i); });
@@ -2261,9 +2276,12 @@ export default function DashboardTecnico() {
             {/* Filter Toggle com Motion Padronizado */}
             <div className="flex gap-2 bg-slate-100 p-1.5 rounded-2xl border border-slate-200/80 shadow-2xs">
               <button
+                type="button"
+                aria-pressed={filterMode === 'minhas'}
                 onClick={() => {
                   setFilterMode('minhas');
                   setSelectedFarmId(null);
+                  setMapResetNonce(n => n + 1);
                 }}
                 className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-extrabold transition-all duration-300 flex items-center justify-center gap-1.5 cursor-pointer ${
                   filterMode === 'minhas' 
@@ -2273,11 +2291,19 @@ export default function DashboardTecnico() {
               >
                 <MapPin className="w-3.5 h-3.5" />
                 <span>Minhas Fazendas</span>
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-black ${
+                  filterMode === 'minhas' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'
+                }`}>
+                  {minhasFarmsCount}
+                </span>
               </button>
               <button
+                type="button"
+                aria-pressed={filterMode === 'todas'}
                 onClick={() => {
                   setFilterMode('todas');
                   setSelectedFarmId(null);
+                  setMapResetNonce(n => n + 1);
                 }}
                 className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-extrabold transition-all duration-300 flex items-center justify-center gap-1.5 cursor-pointer ${
                   filterMode === 'todas' 
@@ -2287,6 +2313,11 @@ export default function DashboardTecnico() {
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>Todas as Fazendas</span>
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-black ${
+                  filterMode === 'todas' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'
+                }`}>
+                  {todasFarmsCount}
+                </span>
               </button>
             </div>
 
@@ -2496,6 +2527,7 @@ export default function DashboardTecnico() {
                 farms={filteredFarmsGeoJSON}
                 farmsData={filteredFarmsGeoJSON}
                 selectedFarmId={selectedFarmId}
+                resetViewNonce={mapResetNonce}
                 onSelectFarm={(id) => setSelectedFarmId(prev => prev === id ? null : id)}
                 activeTab={activeTab}
               />

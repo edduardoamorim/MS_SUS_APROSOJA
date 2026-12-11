@@ -11,6 +11,7 @@ interface MapViewProps {
   embargoes?: FeatureCollection;
   municipalities?: FeatureCollection;
   selectedFarmId?: string | null;
+  resetViewNonce?: number;
   onMapClick?: (lng: number, lat: number) => void;
   onSelectFarm?: (id: string | null) => void;
   interactive?: boolean;
@@ -57,7 +58,7 @@ const cartoVoyagerStyle: any = {
 // Curva Easing de Altíssima Suavidade (Cubic Ease-In-Out para voos de câmera cinematográficos)
 const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
-export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, embargoes, municipalities, selectedFarmId, onMapClick, onSelectFarm, interactive = true, activeTab, isVisible }: MapViewProps) {
+export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, embargoes, municipalities, selectedFarmId, resetViewNonce, onMapClick, onSelectFarm, interactive = true, activeTab, isVisible }: MapViewProps) {
   const mapRef = useRef<MapRef>(null);
   const boundsSignatureRef = useRef<string>('');
   const hasFramedOnceRef = useRef<boolean>(false);
@@ -121,7 +122,7 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
         .map(f => String(f.properties?.id ?? ''))
         .sort()
         .join(',');
-      const signature = `${selectedFarmId || ''}|${sortedIds}|${minLng.toFixed(5)},${minLat.toFixed(5)},${maxLng.toFixed(5)},${maxLat.toFixed(5)}`;
+      const signature = `${selectedFarmId || ''}|${resetViewNonce ?? 0}|${sortedIds}|${minLng.toFixed(5)},${minLat.toFixed(5)},${maxLng.toFixed(5)},${maxLat.toFixed(5)}`;
 
       if (signature === boundsSignatureRef.current) {
         return;
@@ -189,13 +190,13 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
     }
   };
 
-  // 1. Transição fluida de câmera ao alterar a fazenda selecionada ou lista de fazendas
+  // 1. Transição fluida de câmera ao alterar a fazenda selecionada, lista de fazendas ou filtro ativo
   useEffect(() => {
     const rafId = requestAnimationFrame(() => {
       animateToBounds(false);
     });
     return () => cancelAnimationFrame(rafId);
-  }, [farms, selectedFarmId]);
+  }, [farms, selectedFarmId, resetViewNonce]);
 
   // 2. Ajuste do canvas apenas ao trocar de aba ou tornar o componente visível
   useEffect(() => {
