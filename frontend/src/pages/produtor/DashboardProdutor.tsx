@@ -681,23 +681,43 @@ export default function DashboardProdutor() {
             if (!geom) {
               try {
                 if (p.codigo_car) {
-                  const { data } = await supabase
+                  const cleanCar = p.codigo_car.trim();
+                  let { data } = await supabase
                     .from('imoveis_car')
                     .select('geom')
-                    .or(`codigosica.ilike.%${p.codigo_car}%,cod_imovel.ilike.%${p.codigo_car}%`)
+                    .eq('cod_imovel', cleanCar)
                     .limit(1)
                     .maybeSingle();
+                  if (!data?.geom) {
+                    const { data: data2 } = await supabase
+                      .from('imoveis_car')
+                      .select('geom')
+                      .eq('codigosica', cleanCar)
+                      .limit(1)
+                      .maybeSingle();
+                    data = data2;
+                  }
                   if (data?.geom) {
                     geom = typeof data.geom === 'string' && data.geom.trim().startsWith('{') ? JSON.parse(data.geom) : data.geom;
                   }
                 }
                 if (!geom && p.codigo_sigef) {
-                  const { data } = await supabase
+                  const cleanSigef = p.codigo_sigef.trim();
+                  let { data } = await supabase
                     .from('imoveis_sigef')
                     .select('geom')
-                    .or(`parcela_co.ilike.${p.codigo_sigef},codigo_imo.ilike.${p.codigo_sigef}`)
+                    .eq('parcela_co', cleanSigef)
                     .limit(1)
                     .maybeSingle();
+                  if (!data?.geom) {
+                    const { data: data2 } = await supabase
+                      .from('imoveis_sigef')
+                      .select('geom')
+                      .eq('codigo_imo', cleanSigef)
+                      .limit(1)
+                      .maybeSingle();
+                    data = data2;
+                  }
                   if (data?.geom) {
                     geom = typeof data.geom === 'string' && data.geom.trim().startsWith('{') ? JSON.parse(data.geom) : data.geom;
                   }

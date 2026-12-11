@@ -164,24 +164,42 @@ export default function GestorMapa() {
             try {
               if (p.codigo_car) {
                 const cleanCar = p.codigo_car.trim();
-                const { data: carGeomData } = await supabase
+                let { data: carGeomData } = await supabase
                   .from('imoveis_car')
                   .select('geom')
-                  .or(`cod_imovel.ilike.${cleanCar},codigosica.ilike.${cleanCar}`)
+                  .eq('cod_imovel', cleanCar)
                   .limit(1)
                   .maybeSingle();
+                if (!carGeomData?.geom) {
+                  const { data: carGeomData2 } = await supabase
+                    .from('imoveis_car')
+                    .select('geom')
+                    .eq('codigosica', cleanCar)
+                    .limit(1)
+                    .maybeSingle();
+                  carGeomData = carGeomData2;
+                }
                 if (carGeomData?.geom) {
                   geom = typeof carGeomData.geom === 'string' && carGeomData.geom.trim().startsWith('{') ? JSON.parse(carGeomData.geom) : carGeomData.geom;
                 }
               }
               if (!geom && p.codigo_sigef) {
                 const cleanSigef = p.codigo_sigef.trim();
-                const { data: sigefGeomData } = await supabase
+                let { data: sigefGeomData } = await supabase
                   .from('imoveis_sigef')
                   .select('geom')
-                  .or(`parcela_co.ilike.${cleanSigef},codigo_imo.ilike.${cleanSigef}`)
+                  .eq('parcela_co', cleanSigef)
                   .limit(1)
                   .maybeSingle();
+                if (!sigefGeomData?.geom) {
+                  const { data: sigefGeomData2 } = await supabase
+                    .from('imoveis_sigef')
+                    .select('geom')
+                    .eq('codigo_imo', cleanSigef)
+                    .limit(1)
+                    .maybeSingle();
+                  sigefGeomData = sigefGeomData2;
+                }
                 if (sigefGeomData?.geom) {
                   geom = typeof sigefGeomData.geom === 'string' && sigefGeomData.geom.trim().startsWith('{') ? JSON.parse(sigefGeomData.geom) : sigefGeomData.geom;
                 }

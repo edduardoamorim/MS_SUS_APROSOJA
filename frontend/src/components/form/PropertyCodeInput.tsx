@@ -222,54 +222,21 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
       for (const term of searchTerms) {
         if (results.length >= 10) break;
 
-        // 1. Tentar codigosica
-        try {
-          const { data } = await supabase
-            .from('imoveis_car')
-            .select('*')
-            .ilike('codigosica', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
-        } catch (e) {}
+        const safeTerm = term.replace(/[,()]/g, ' ').trim();
+        if (!safeTerm) continue;
 
-        // 2. Tentar cod_imovel
         try {
           const { data } = await supabase
             .from('imoveis_car')
-            .select('*')
-            .ilike('cod_imovel', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
-        } catch (e) {}
-
-        // 3. Tentar nomeprop_1 (Nome da fazenda no CAR-SHP-2026)
-        try {
-          const { data } = await supabase
-            .from('imoveis_car')
-            .select('*')
-            .ilike('nomeprop_1', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
-        } catch (e) {}
-
-        // 4. Tentar nome_imovel
-        try {
-          const { data } = await supabase
-            .from('imoveis_car')
-            .select('*')
-            .ilike('nome_imovel', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
-        } catch (e) {}
-
-        // 5. Tentar numerocar
-        try {
-          const { data } = await supabase
-            .from('imoveis_car')
-            .select('*')
-            .ilike('numerocar', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
+            .select('id, codigosica, cod_imovel, numerocar, nomeprop_1, nome_imovel, municipio, areatotalc, area_total_ha, situcaocad, situacao_cadastral')
+            .or(
+              `codigosica.ilike.%${safeTerm}%,cod_imovel.ilike.%${safeTerm}%,nomeprop_1.ilike.%${safeTerm}%,nome_imovel.ilike.%${safeTerm}%,numerocar.ilike.%${safeTerm}%`
+            )
+            .limit(15);
+          if (data && data.length > 0) {
+            results = [...results, ...data];
+            if (results.length >= 10) break;
+          }
         } catch (e) {}
       }
 
@@ -310,15 +277,28 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
     // Usar geometria direta se disponível
     let geom = suggestion.geom || null;
 
-    if (!geom && cod_imovel) {
+    if (!geom && (suggestion.id || cod_imovel)) {
       try {
-        let { data: carGeomData } = await supabase
-          .from('imoveis_car')
-          .select('geom')
-          .eq('cod_imovel', cod_imovel)
-          .limit(1)
-          .maybeSingle();
-        if (!carGeomData?.geom) {
+        let carGeomData: { geom?: any } | null = null;
+        if (suggestion.id) {
+          const { data: byId } = await supabase
+            .from('imoveis_car')
+            .select('geom')
+            .eq('id', suggestion.id)
+            .limit(1)
+            .maybeSingle();
+          carGeomData = byId;
+        }
+        if (!carGeomData?.geom && cod_imovel) {
+          const { data: byCod } = await supabase
+            .from('imoveis_car')
+            .select('geom')
+            .eq('cod_imovel', cod_imovel)
+            .limit(1)
+            .maybeSingle();
+          carGeomData = byCod;
+        }
+        if (!carGeomData?.geom && cod_imovel) {
           const { data: carGeomData2 } = await supabase
             .from('imoveis_car')
             .select('geom')
@@ -375,34 +355,21 @@ export default function PropertyCodeInput({ onChange, initialNomeFazenda = '', i
       for (const term of searchTerms) {
         if (results.length >= 10) break;
 
-        // 1. parcela_co
-        try {
-          const { data } = await supabase
-            .from('imoveis_sigef')
-            .select('*')
-            .ilike('parcela_co', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
-        } catch (e) {}
+        const safeTerm = term.replace(/[,()]/g, ' ').trim();
+        if (!safeTerm) continue;
 
-        // 2. codigo_imo
         try {
           const { data } = await supabase
             .from('imoveis_sigef')
-            .select('*')
-            .ilike('codigo_imo', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
-        } catch (e) {}
-
-        // 3. nome_area
-        try {
-          const { data } = await supabase
-            .from('imoveis_sigef')
-            .select('*')
-            .ilike('nome_area', `%${term}%`)
-            .limit(10);
-          if (data && data.length > 0) results = [...results, ...data];
+            .select('id, parcela_co, codigo_imo, nome_area, municipio_, area_area_, situacao_i, status')
+            .or(
+              `parcela_co.ilike.%${safeTerm}%,codigo_imo.ilike.%${safeTerm}%,nome_area.ilike.%${safeTerm}%`
+            )
+            .limit(15);
+          if (data && data.length > 0) {
+            results = [...results, ...data];
+            if (results.length >= 10) break;
+          }
         } catch (e) {}
       }
 
