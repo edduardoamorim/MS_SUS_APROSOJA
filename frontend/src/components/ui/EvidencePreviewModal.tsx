@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Image as ImageIcon,
   Loader2,
   X,
 } from 'lucide-react';
@@ -47,14 +48,19 @@ export default function EvidencePreviewModal({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [recoveredOverride, setRecoveredOverride] = useState<string | null>(null);
   const [imgError, setImgError] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [attemptedAutoRecover, setAttemptedAutoRecover] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  const activeUrl = recoveredOverride || galleryUrls[currentIndex] || null;
 
   useEffect(() => {
     const safeIdx = Math.max(0, Math.min(initialIndex, Math.max(0, galleryUrls.length - 1)));
     setCurrentIndex(safeIdx);
     setRecoveredOverride(null);
     setImgError(false);
+    setImgLoaded(false);
     setRecovering(false);
     setAttemptedAutoRecover(false);
   }, [url, urls, initialIndex, galleryUrls.length]);
@@ -62,9 +68,17 @@ export default function EvidencePreviewModal({
   useEffect(() => {
     setRecoveredOverride(null);
     setImgError(false);
+    setImgLoaded(false);
     setRecovering(false);
     setAttemptedAutoRecover(false);
   }, [currentIndex]);
+
+  useEffect(() => {
+    setImgLoaded(false);
+    if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+      setImgLoaded(true);
+    }
+  }, [activeUrl]);
 
   useEffect(() => {
     if (galleryUrls.length === 0) return;
@@ -81,7 +95,6 @@ export default function EvidencePreviewModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [galleryUrls.length, onClose]);
 
-  const activeUrl = recoveredOverride || galleryUrls[currentIndex] || null;
   if (!activeUrl) return null;
 
   const hasMultiple = galleryUrls.length > 1;
@@ -114,7 +127,7 @@ export default function EvidencePreviewModal({
   const renderThumbnailsBar = () => {
     if (!hasMultiple) return null;
     return (
-      <div className="mt-2.5 flex items-center gap-2 overflow-x-auto max-w-full px-2 py-1">
+      <div className="flex items-center gap-2 overflow-x-auto max-w-full px-2 py-1">
         {galleryUrls.map((gUrl, idx) => {
           const isThumbPdf = isPdfEvidence(gUrl);
           const isActive = idx === currentIndex;
@@ -233,20 +246,35 @@ export default function EvidencePreviewModal({
       onClick={onClose}
     >
       <div
-        className="relative max-w-4xl max-h-[90vh] flex flex-col items-center bg-slate-900/95 p-4 rounded-3xl border border-slate-700 shadow-2xl"
+        className="w-[94vw] max-w-4xl h-[86vh] max-h-[820px] flex flex-col bg-slate-900 rounded-3xl overflow-hidden border border-slate-700/80 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <button
-          type="button"
-          onClick={onClose}
-          className="absolute -top-3 -right-3 text-white bg-slate-800 hover:bg-slate-700 p-2 rounded-full transition-all cursor-pointer shadow-xl border border-slate-600 z-10"
-          title="Fechar"
-          aria-label="Fechar imagem"
-        >
-          <X className="w-5 h-5" />
-        </button>
+        {/* Top Header Bar */}
+        <div className="flex items-center justify-between px-5 py-3.5 bg-slate-800/95 border-b border-slate-700/80 gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ImageIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="text-xs sm:text-sm font-extrabold text-white truncate">
+              Visualizador de Evidência
+            </span>
+            {hasMultiple && (
+              <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-black shrink-0 border border-emerald-400/30">
+                {currentIndex + 1} de {galleryUrls.length}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-9 h-9 rounded-xl flex items-center justify-center text-slate-300 hover:text-white hover:bg-slate-700/80 transition-colors cursor-pointer shrink-0"
+            title="Fechar"
+            aria-label="Fechar imagem"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
 
-        <div className="relative max-h-[75vh] overflow-hidden rounded-2xl flex items-center justify-center bg-slate-950 min-w-[280px] sm:min-w-[360px] min-h-[220px]">
+        {/* Image Stage */}
+        <div className="flex-1 min-h-0 w-full bg-slate-950 relative flex items-center justify-center p-3 sm:p-5 overflow-hidden">
           {recovering ? (
             <div className="p-8 text-center text-slate-400 flex flex-col items-center gap-2">
               <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
@@ -285,82 +313,104 @@ export default function EvidencePreviewModal({
               </div>
             </div>
           ) : (
-            <img
-              src={activeUrl}
-              alt={title || 'Evidência Ampliada'}
-              onError={async () => {
-                if (onRecoverUrl && !attemptedAutoRecover) {
-                  setAttemptedAutoRecover(true);
-                  setRecovering(true);
-                  try {
-                    const recovered = await onRecoverUrl(activeUrl);
-                    if (recovered && recovered !== activeUrl) {
-                      setRecoveredOverride(cleanEvidenceUrl(recovered) || recovered);
-                      setRecovering(false);
-                      return;
+            <>
+              {!imgLoaded && !imgError && !recovering && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-400 pointer-events-none z-10">
+                  <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
+                  <span className="text-xs font-bold">Carregando imagem...</span>
+                </div>
+              )}
+              <img
+                key={activeUrl}
+                ref={imgRef}
+                src={activeUrl}
+                alt={title || 'Evidência Ampliada'}
+                decoding="async"
+                onLoad={() => setImgLoaded(true)}
+                onError={async () => {
+                  if (onRecoverUrl && !attemptedAutoRecover) {
+                    setAttemptedAutoRecover(true);
+                    setRecovering(true);
+                    try {
+                      const recovered = await onRecoverUrl(activeUrl);
+                      if (recovered && recovered !== activeUrl) {
+                        setRecoveredOverride(cleanEvidenceUrl(recovered) || recovered);
+                        setRecovering(false);
+                        return;
+                      }
+                    } catch {
+                      // segue para fallback de erro
                     }
-                  } catch {
-                    // segue para fallback de erro
+                    setRecovering(false);
                   }
-                  setRecovering(false);
-                }
-                setImgError(true);
-              }}
-              className="max-w-full max-h-[75vh] object-contain rounded-xl"
-            />
+                  setImgError(true);
+                }}
+                className={`max-w-full max-h-full object-contain rounded-xl transition-opacity duration-300 ${
+                  imgLoaded ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+            </>
+          )}
+
+          {hasMultiple && (
+            <>
+              <button
+                type="button"
+                onClick={goPrev}
+                className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-700/80 flex items-center justify-center shadow-lg transition-all cursor-pointer backdrop-blur-xs"
+                aria-label="Anexo anterior"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={goNext}
+                className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-700/80 flex items-center justify-center shadow-lg transition-all cursor-pointer backdrop-blur-xs"
+                aria-label="Próximo anexo"
+              >
+                <ChevronRight className="w-5 h-5" />
+              </button>
+            </>
           )}
         </div>
 
+        {/* Thumbnails Bar */}
         {hasMultiple && (
-          <div className="mt-2 flex items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={goPrev}
-              className="p-2 rounded-full bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer"
-              aria-label="Anexo anterior"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <span className="text-xs font-extrabold text-emerald-300 bg-slate-800 px-3 py-1 rounded-full border border-slate-700">
-              Anexo {currentIndex + 1} de {galleryUrls.length}
-            </span>
-            <button
-              type="button"
-              onClick={goNext}
-              className="p-2 rounded-full bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer"
-              aria-label="Próximo anexo"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+          <div className="bg-slate-900 border-t border-slate-800 px-4 py-2 flex justify-center shrink-0">
+            {renderThumbnailsBar()}
           </div>
         )}
 
-        {renderThumbnailsBar()}
-
-        <div className="mt-3 flex flex-wrap items-center justify-between w-full px-2 gap-3">
-          <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+        {/* Structured Footer */}
+        <div className="px-5 py-3.5 bg-slate-900 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>{title || 'Evidência Comprovatória de Conformidade'}</span>
-          </span>
+            <span
+              className="text-xs font-bold text-slate-200 line-clamp-2"
+              title={title || 'Evidência Comprovatória de Conformidade'}
+            >
+              {title || 'Evidência Comprovatória de Conformidade'}
+            </span>
+          </div>
           {isExternalHttp && (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <a
                 href={activeUrl}
                 download
                 target="_blank"
                 rel="noreferrer"
-                className="text-xs text-slate-200 hover:text-white font-bold flex items-center gap-1 bg-white/10 px-3 py-1.5 rounded-full border border-white/10 transition-colors"
+                className="px-3.5 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-bold border border-slate-700 flex items-center gap-1.5 transition-colors whitespace-nowrap no-underline"
               >
-                <Download className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5 shrink-0" />
                 <span>Baixar</span>
               </a>
               <a
                 href={activeUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="text-xs text-emerald-400 hover:text-white underline font-bold flex items-center gap-1 bg-white/10 px-3 py-1.5 rounded-full border border-white/10 transition-colors"
+                className="px-3.5 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 hover:text-emerald-200 text-xs font-bold border border-emerald-500/30 flex items-center gap-1.5 transition-colors whitespace-nowrap no-underline"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                 <span>Abrir em nova guia</span>
               </a>
             </div>

@@ -1,6 +1,6 @@
-import React, { useState, useEffect, createContext, useContext } from 'react';
+import React, { useState, useEffect, useRef, createContext, useContext } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
-import { supabase } from '../lib/supabase';
+import { supabase, supabaseUrl } from '../lib/supabase';
 
 interface AuthContextType {
   session: Session | null;
@@ -8,6 +8,75 @@ interface AuthContextType {
   role: string | null;
   loading: boolean;
   logout: () => Promise<void>;
+}
+
+interface InitialAuthState {
+  session: Session | null;
+  user: User | null;
+  role: string | null;
+  loading: boolean;
+}
+
+function getSupabaseAuthStorageKey(url: string): string | null {
+  try {
+    if (!url) return null;
+    const hostname = new URL(url).hostname;
+    const ref = hostname.split('.')[0];
+    return ref ? `sb-${ref}-auth-token` : null;
+  } catch {
+    return null;
+  }
+}
+
+function readInitialAuthState(): InitialAuthState {
+  const empty: InitialAuthState = {
+    session: null,
+    user: null,
+    role: null,
+    loading: true,
+  };
+
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+    return empty;
+  }
+
+  try {
+    const storageKey = getSupabaseAuthStorageKey(supabaseUrl);
+    if (!storageKey) return empty;
+
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return empty;
+
+    const parsed = JSON.parse(raw);
+    const candidateSession = parsed?.currentSession ?? parsed?.session ?? parsed;
+    const candidateUser = candidateSession?.user;
+
+    if (
+      !candidateSession ||
+      typeof candidateSession !== 'object' ||
+      typeof candidateSession.access_token !== 'string' ||
+      !candidateSession.access_token ||
+      !candidateUser ||
+      typeof candidateUser.id !== 'string' ||
+      !candidateUser.id
+    ) {
+      return empty;
+    }
+
+    const cachedRole = localStorage.getItem(`ms_cached_role_${candidateUser.id}`);
+    if (!cachedRole) {
+      return empty;
+    }
+
+    return {
+      session: candidateSession as Session,
+      user: candidateUser as User,
+      role: cachedRole,
+      loading: false,
+    };
+  } catch {
+    return empty;
+  }
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -21,21 +90,48 @@ const AuthContext = createContext<AuthContextType>({
 export const useAuth = () => useContext(AuthContext);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [session, setSession] = useState<Session | null>(null);
-  const [user, setUser] = useState<User | null>(null);
-  const [role, setRole] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [initialAuth] = useState<InitialAuthState>(() => readInitialAuthState());
+  const [session, setSession] = useState<Session | null>(initialAuth.session);
+  const [user, setUser] = useState<User | null>(initialAuth.user);
+  const [role, setRole] = useState<string | null>(initialAuth.role);
+  const [loading, setLoading] = useState<boolean>(initialAuth.loading);
+
+  const resolvedUserIdRef = useRef<string | null>(initialAuth.user?.id ?? null);
+  const resolvedRoleRef = useRef<string | null>(initialAuth.role ?? null);
+
+  const updateResolvedRole = (userId: string | null, nextRole: string | null) => {
+    resolvedUserIdRef.current = userId;
+    resolvedRoleRef.current = nextRole;
+    setRole(nextRole);
+  };
+
+  const clearAuthState = () => {
+    setSession(null);
+    setUser(null);
+    updateResolvedRole(null, null);
+  };
+
+  const hasResolvedRoleForUser = (userId: string): boolean => {
+    if (resolvedUserIdRef.current === userId && Boolean(resolvedRoleRef.current)) {
+      return true;
+    }
+    try {
+      return Boolean(localStorage.getItem(`ms_cached_role_${userId}`));
+    } catch {
+      return false;
+    }
+  };
 
   const loadUserRole = async (usr: User | null) => {
     if (!usr) {
-      setRole(null);
+      updateResolvedRole(null, null);
       return;
     }
 
     const cachedRoleKey = `ms_cached_role_${usr.id}`;
     const localRole = localStorage.getItem(cachedRoleKey);
     if (localRole) {
-      setRole(localRole);
+      updateResolvedRole(usr.id, localRole);
     }
 
     const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
@@ -73,14 +169,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           try {
             await supabase.auth.signOut();
           } catch {}
-          setSession(null);
-          setUser(null);
-          setRole(null);
+          clearAuthState();
           return;
         }
 
         if (perfil?.role) {
-          setRole(perfil.role);
+          updateResolvedRole(usr.id, perfil.role);
           localStorage.setItem(cachedRoleKey, perfil.role);
           return;
         }
@@ -90,7 +184,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const fallbackRole = localRole || usr.user_metadata?.role || 'produtor';
-    setRole(fallbackRole);
+    updateResolvedRole(usr.id, fallbackRole);
     localStorage.setItem(cachedRoleKey, fallbackRole);
   };
 
@@ -106,9 +200,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (e) {
       console.warn('Erro ao fazer logout do Supabase:', e);
     }
-    setSession(null);
-    setUser(null);
-    setRole(null);
+    clearAuthState();
+    setLoading(false);
   };
 
   useEffect(() => {
@@ -121,39 +214,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     supabase.auth.getSession().then(({ data: { session: currentSession } }: any) => {
       if (!isMounted) return;
       if (currentSession?.user) {
-        setLoading(true);
+        const alreadyResolved = hasResolvedRoleForUser(currentSession.user.id);
+        if (!alreadyResolved) {
+          setLoading(true);
+        }
         setSession(currentSession);
         setUser(currentSession.user);
         loadUserRole(currentSession.user).finally(() => {
           if (isMounted) setLoading(false);
         });
       } else {
-        setSession(null);
-        setUser(null);
-        setRole(null);
+        clearAuthState();
         setLoading(false);
       }
     }).catch((err: any) => {
       console.warn('Erro ao obter sessão do Supabase:', err);
       if (!isMounted) return;
-      setSession(null);
-      setUser(null);
-      setRole(null);
+      clearAuthState();
       setLoading(false);
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event: any, nextSession: any) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event: string, nextSession: any) => {
       if (!isMounted) return;
       if (nextSession?.user) {
-        setLoading(true);
+        const skipLoading =
+          event === 'INITIAL_SESSION' ||
+          event === 'TOKEN_REFRESHED' ||
+          hasResolvedRoleForUser(nextSession.user.id);
+
+        if (!skipLoading) {
+          setLoading(true);
+        }
         setSession(nextSession);
         setUser(nextSession.user);
-        await loadUserRole(nextSession.user);
-        if (isMounted) setLoading(false);
+        try {
+          await loadUserRole(nextSession.user);
+        } finally {
+          if (isMounted) setLoading(false);
+        }
       } else {
-        setSession(null);
-        setUser(null);
-        setRole(null);
+        clearAuthState();
         if (isMounted) setLoading(false);
       }
     });

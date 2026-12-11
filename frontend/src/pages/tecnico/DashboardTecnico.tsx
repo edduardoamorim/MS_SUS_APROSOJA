@@ -168,6 +168,8 @@ export default function DashboardTecnico() {
 
   // Documentação e Evidências States
   const [documentos, setDocumentos] = useState<any[]>([]);
+  const documentosCountRef = useRef(0);
+  documentosCountRef.current = documentos.length;
   const [loadingDocs, setLoadingDocs] = useState(() => {
     if (typeof window !== 'undefined') {
       return new URLSearchParams(window.location.search).get('tab') === 'documentacao';
@@ -451,13 +453,33 @@ export default function DashboardTecnico() {
     await fetchTechnicalDocuments();
   };
 
+  const sanitizeDocsForCache = (docs: any[]): any[] => {
+    const cleanUrl = (u: any) => (typeof u === 'string' && u.startsWith('blob:') ? '' : u);
+    return docs.map(doc => {
+      if (!doc || typeof doc !== 'object') return doc;
+      const next: any = {
+        ...doc,
+        url: cleanUrl(doc.url),
+        arquivo_url: cleanUrl(doc.arquivo_url)
+      };
+      if (Array.isArray(doc.anexos)) {
+        next.anexos = doc.anexos.map((a: any) =>
+          typeof a === 'string' ? cleanUrl(a) : a && typeof a === 'object' ? { ...a, url: cleanUrl(a.url) } : a
+        );
+      }
+      return next;
+    });
+  };
+
   const fetchTechnicalDocuments = async () => {
     if (isFetchingDocsRef.current) {
       hasQueuedDocsFetchRef.current = true;
       return;
     }
     isFetchingDocsRef.current = true;
-    setLoadingDocs(true);
+    if (documentosCountRef.current === 0) {
+      setLoadingDocs(true);
+    }
     try {
       const docs = await fetchUnifiedDocuments({
         role: 'tecnico',
@@ -466,9 +488,13 @@ export default function DashboardTecnico() {
         fallbackAuditorias: auditorias,
         onLocalSnapshot: (localDocs) => {
           setDocumentos(localDocs);
+          if (localDocs.length > 0) setLoadingDocs(false);
         },
       });
       setDocumentos(docs);
+      if (docs && docs.length > 0) {
+        cacheReadData('tecnico_documentos_unified', sanitizeDocsForCache(docs)).catch(() => {});
+      }
     } catch (err: any) {
       console.error('Erro ao carregar documentos no técnico:', err);
     } finally {
@@ -484,10 +510,10 @@ export default function DashboardTecnico() {
   const { isOnline, connectionState, syncNow, isSyncing } = useSync();
   const isOfflineMode = (typeof navigator !== 'undefined' && !navigator.onLine) || !isOnline || connectionState === 'OFFLINE';
 
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const liveAuditorias = useLiveAuditorias();
-  const [auditorias, setAuditorias] = useState<any[]>(getInitialDefaultAuditorias);
-  const [properties, setProperties] = useState<any[]>(getInitialDefaultProperties);
+  const [auditorias, setAuditorias] = useState<any[]>([]);
+  const [properties, setProperties] = useState<any[]>([]);
   const [isPreparingField, setIsPreparingField] = useState(false);
   const [lastPrepSummary, setLastPrepSummary] = useState<string | null>(null);
 
@@ -499,13 +525,21 @@ export default function DashboardTecnico() {
     }
   }, [liveAuditorias]);
 
-  // Prioridade de leitura local imediata (0ms) ao montar
+  // Prioridade de leitura local imediata (~5ms) ao montar (sem competir com fetchAudits)
   useEffect(() => {
     let isMounted = true;
     const initLocalData = async () => {
+      getCachedReadData('tecnico_documentos_unified').then((cachedDocs: any) => {
+        if (!isMounted) return;
+        if (Array.isArray(cachedDocs) && cachedDocs.length > 0) {
+          setDocumentos(prev => (prev.length > 0 ? prev : cachedDocs));
+          setLoadingDocs(false);
+        }
+      }).catch(() => {});
+
       try {
         let local = await db.cached_auditorias.toArray();
-        if (!local || local.length === 0) {
+        if ((!local || local.length === 0) && typeof navigator !== 'undefined' && !navigator.onLine) {
           local = await seedDefaultAuditorias();
         }
         if (!isMounted) return;
@@ -530,25 +564,10 @@ export default function DashboardTecnico() {
       } catch (e) {
         if (isMounted) setLoading(false);
       }
-      fetchCollaborativeMapData();
-      if (typeof navigator !== 'undefined' && navigator.onLine && user) {
-        prepareFieldModeData(user).then((res) => {
-          if ((res as any)?.summary) setLastPrepSummary((res as any).summary);
-          else if (res?.success) {
-            getLastFieldPrepInfo().then(info => {
-              if (info?.summary) setLastPrepSummary(info.summary);
-            }).catch(() => {});
-          }
-        }).catch(() => {
-          getLastFieldPrepInfo().then(info => {
-            if (info?.summary) setLastPrepSummary(info.summary);
-          }).catch(() => {});
-        });
-      } else {
-        getLastFieldPrepInfo().then(info => {
-          if (info?.summary) setLastPrepSummary(info.summary);
-        }).catch(() => {});
-      }
+
+      getLastFieldPrepInfo().then(info => {
+        if (isMounted && info?.summary) setLastPrepSummary(info.summary);
+      }).catch(() => {});
     };
     initLocalData();
     return () => { isMounted = false; };
@@ -560,7 +579,12 @@ export default function DashboardTecnico() {
   const [pdfAmpliado, setPdfAmpliado] = useState<string | null>(null);
 
   // Map & Collaborative States
-  const [farmsData, setFarmsData] = useState<FeatureCollection>(getInitialFarmsGeoJSON);
+  const [farmsData, setFarmsData] = useState<FeatureCollection>({ type: 'FeatureCollection', features: [] });
+  const [loadingMap, setLoadingMap] = useState(true);
+  const isFetchingMapRef = useRef(false);
+  const lastMapFetchRef = useRef(0);
+  const lastMapFetchUserIdRef = useRef<string | null>(null);
+  const hasQueuedMapFetchRef = useRef(false);
   const [selectedFarmId, setSelectedFarmId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [allAuditorias, setAllAuditorias] = useState<any[]>([]);
@@ -685,11 +709,22 @@ export default function DashboardTecnico() {
   ]);
 
   useEffect(() => {
+    let active = true;
+    if (user?.id) {
+      getCachedReadData(`tecnico_map_geojson_${user.id}`).then((cached: any) => {
+        if (!active) return;
+        if (cached && cached.type === 'FeatureCollection' && Array.isArray(cached.features) && cached.features.length > 0) {
+          setFarmsData(prev => (prev.features.length > 0 ? prev : cached));
+          setLoadingMap(false);
+        }
+      }).catch(() => {});
+    }
     fetchAudits();
     fetchAuxiliaryData();
     fetchCollaborativeMapData();
+    return () => { active = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user]);
+  }, [user?.id]);
 
   async function fetchAuxiliaryData() {
     try {
@@ -846,7 +881,19 @@ export default function DashboardTecnico() {
     return maxTs;
   }
 
-  async function fetchCollaborativeMapData() {
+  async function fetchCollaborativeMapData(force = false) {
+    const now = Date.now();
+    const currentUserId = user?.id || null;
+    if (isFetchingMapRef.current) {
+      if (force || lastMapFetchUserIdRef.current !== currentUserId) hasQueuedMapFetchRef.current = true;
+      return;
+    }
+    if (!force && lastMapFetchRef.current > 0 && now - lastMapFetchRef.current < 3000 && lastMapFetchUserIdRef.current === currentUserId) {
+      return;
+    }
+    isFetchingMapRef.current = true;
+    lastMapFetchRef.current = now;
+    lastMapFetchUserIdRef.current = currentUserId;
     try {
       // 1. Carregar TODAS as propriedades cadastradas na tabela 'propriedades'
       let propsList: any[] = [];
@@ -877,7 +924,7 @@ export default function DashboardTecnico() {
       // Fallback local-first do Dexie se offline ou retorno vazio
       if (propsList.length === 0) {
         let cached = await db.cached_auditorias.toArray();
-        if (!cached || cached.length === 0) {
+        if ((!cached || cached.length === 0) && typeof navigator !== 'undefined' && !navigator.onLine) {
           cached = await seedDefaultAuditorias();
         }
         if (cached && cached.length > 0) {
@@ -1123,9 +1170,21 @@ export default function DashboardTecnico() {
         return timeB - timeA;
       });
 
-      setFarmsData({ type: 'FeatureCollection', features });
+      const nextGeoJSON: FeatureCollection = { type: 'FeatureCollection', features };
+      setFarmsData(nextGeoJSON);
+      setLoadingMap(false);
+      if (user?.id && typeof navigator !== 'undefined' && navigator.onLine && features.length > 0) {
+        cacheReadData(`tecnico_map_geojson_${user.id}`, nextGeoJSON).catch(() => {});
+      }
     } catch (err) {
       console.error('Erro ao carregar mapa colaborativo:', err);
+    } finally {
+      setLoadingMap(false);
+      isFetchingMapRef.current = false;
+      if (hasQueuedMapFetchRef.current) {
+        hasQueuedMapFetchRef.current = false;
+        fetchCollaborativeMapData(true);
+      }
     }
   }
 
@@ -1764,7 +1823,7 @@ export default function DashboardTecnico() {
       }
       return;
     }
-    if (!force && now - lastAuditsFetchRef.current < 4000 && auditorias.length > 0) return;
+    if (!force && lastAuditsFetchRef.current > 0 && now - lastAuditsFetchRef.current < 4000) return;
 
     isFetchingAuditsRef.current = true;
     lastAuditsFetchRef.current = now;
@@ -1772,7 +1831,7 @@ export default function DashboardTecnico() {
     // 1. CARREGAMENTO IMEDIATO LOCAL-FIRST DO DEXIE (CACHE-FIRST / 0ms)
     try {
       let local = await db.cached_auditorias.toArray();
-      if (!local || local.length === 0) {
+      if ((!local || local.length === 0) && typeof navigator !== 'undefined' && !navigator.onLine) {
         local = await seedDefaultAuditorias();
       }
       if (local && local.length > 0) {
@@ -2073,19 +2132,25 @@ export default function DashboardTecnico() {
   };
 
   const isOfflineFilter = typeof navigator !== 'undefined' && !navigator.onLine;
-  const filteredFarms = farmsData.features.filter(f => {
-    const matchSearch = (f.properties?.name || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (f.properties?.municipio || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (f.properties?.tecnico_nome || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (f.properties?.produtor || '').toLowerCase().includes(searchQuery.toLowerCase());
-    const matchFilter = filterMode === 'todas' || f.properties?.isMine || isOfflineFilter;
-    return matchSearch && matchFilter;
-  });
+  const filteredFarms = useMemo(() => {
+    const query = searchQuery.toLowerCase();
+    return farmsData.features.filter(f => {
+      const matchSearch = (f.properties?.name || '').toLowerCase().includes(query) ||
+        (f.properties?.municipio || '').toLowerCase().includes(query) ||
+        (f.properties?.tecnico_nome || '').toLowerCase().includes(query) ||
+        (f.properties?.produtor || '').toLowerCase().includes(query);
+      const matchFilter = filterMode === 'todas' || f.properties?.isMine || isOfflineFilter;
+      return matchSearch && matchFilter;
+    });
+  }, [farmsData, searchQuery, filterMode, isOfflineFilter]);
 
   const techColorMap: Record<string, string> = {};
   allTechnicians.forEach((t, i) => { techColorMap[t.id] = getTechnicianColor(t.nome, i); });
 
-  const filteredFarmsGeoJSON: FeatureCollection = { type: 'FeatureCollection', features: filteredFarms };
+  const filteredFarmsGeoJSON: FeatureCollection = useMemo(() => ({
+    type: 'FeatureCollection',
+    features: filteredFarms
+  }), [filteredFarms]);
 
   const filteredDocs = useMemo(() => {
     return documentos.filter(doc => {
@@ -2285,13 +2350,26 @@ export default function DashboardTecnico() {
 
               {/* Farm List */}
               <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1 scrollbar-thin">
-                {filteredFarms.length === 0 && (
+                {loadingMap && filteredFarms.length === 0 ? (
+                  <div className="space-y-2.5 py-1" aria-label="Carregando propriedades">
+                    {[0, 1, 2, 3].map((i) => (
+                      <div key={i} className="rounded-xl border border-border bg-card p-3.5 animate-pulse space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="h-4 w-40 bg-slate-200 rounded" />
+                          <div className="h-5 w-20 bg-slate-200 rounded-full" />
+                        </div>
+                        <div className="h-3 w-28 bg-slate-100 rounded" />
+                        <div className="h-3 w-32 bg-slate-100 rounded" />
+                      </div>
+                    ))}
+                  </div>
+                ) : filteredFarms.length === 0 ? (
                   <div className="text-center py-10 text-muted-foreground">
                     <AlertTriangle className="w-8 h-8 mx-auto mb-2 text-amber-400" />
                     <p className="text-sm font-medium">Nenhuma propriedade encontrada</p>
                     <p className="text-xs mt-1">Cadastre ou altere o filtro</p>
                   </div>
-                )}
+                ) : null}
                 {filteredFarms.map((farm, idx) => {
                   const props = farm.properties!;
                   const isSelected = selectedFarmId === props.id;

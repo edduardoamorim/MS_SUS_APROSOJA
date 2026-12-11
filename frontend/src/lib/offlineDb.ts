@@ -1242,7 +1242,7 @@ export async function bulkSaveAuditorias(auditorias: CachedAuditoria[]) {
  */
 export async function reconcileCachedAuditorias(
   remoteAuditorias: CachedAuditoria[],
-  options?: { pruneOrphanRespostas?: boolean }
+  options?: { pruneOrphanRespostas?: boolean; preserveNewerLocalTimestamp?: boolean }
 ): Promise<CachedAuditoria[]> {
   if (!remoteAuditorias || remoteAuditorias.length === 0) {
     return deduplicateCachedAuditorias(await db.cached_auditorias.toArray());
@@ -1320,12 +1320,14 @@ export async function reconcileCachedAuditorias(
         if (existingLocal && (protectedMetaAuditIds.has(remote.id) || (propId && protectedPropIds.has(propId)))) {
           return existingLocal;
         }
-        if (existingLocal && protectedAuditIds.has(remote.id)) {
+        if (existingLocal && (protectedAuditIds.has(remote.id) || options?.preserveNewerLocalTimestamp)) {
           const localTs = getAuditoriaTimestampMs(existingLocal);
           const remoteTs = getAuditoriaTimestampMs(remote);
           return {
             ...remote,
-            ultima_alteracao_at: localTs > remoteTs ? existingLocal.ultima_alteracao_at : remote.ultima_alteracao_at
+            ultima_alteracao_at: localTs > remoteTs
+              ? (existingLocal.ultima_alteracao_at || remote.ultima_alteracao_at)
+              : remote.ultima_alteracao_at
           };
         }
         return remote;
@@ -1570,16 +1572,18 @@ export function getDefaultAuditoriasSeed(): CachedAuditoria[] {
 }
 
 export function useLiveAuditorias(filterFn?: (a: CachedAuditoria) => boolean): CachedAuditoria[] {
-  const defaultList = getDefaultAuditoriasSeed();
   return useLiveDexieQuery(async () => {
     const list = await db.cached_auditorias.toArray();
-    const effectiveList = list && list.length > 0 ? list : defaultList;
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+    const effectiveList = list && list.length > 0
+      ? list
+      : (isOffline ? getDefaultAuditoriasSeed() : []);
     const sorted = deduplicateCachedAuditorias(effectiveList);
     if (filterFn) {
       return sorted.filter(filterFn);
     }
     return sorted;
-  }, [filterFn], defaultList);
+  }, [filterFn], []);
 }
 
 /**

@@ -114,14 +114,14 @@ export async function seedDefaultAuditorias(): Promise<CachedAuditoria[]> {
  */
 export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
   try {
-    // 1. Garante que se o Dexie estiver vazio, seja populado imediatamente (0ms)
-    const count = await db.cached_auditorias.count();
-    if (count === 0) {
-      await seedDefaultAuditorias();
-    }
+    const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
 
-    // 2. Se estiver offline, retorna imediatamente o cache Dexie
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    // 1. Se estiver offline, retorna imediatamente o cache Dexie (fazendo seed apenas se estiver vazio)
+    if (isOffline) {
+      const count = await db.cached_auditorias.count();
+      if (count === 0) {
+        return await seedDefaultAuditorias();
+      }
       return await db.cached_auditorias.toArray();
     }
 
@@ -206,7 +206,7 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
           ultima_alteracao_at: a.updated_at || a.created_at
         };
       });
-      const reconciled = await reconcileCachedAuditorias(mapped);
+      const reconciled = await reconcileCachedAuditorias(mapped, { preserveNewerLocalTimestamp: true });
       const validAuditIds = new Set(reconciled.map(a => a.id));
 
       // Hidratação proativa de respostas mais recentes em background para manter tablet e PC perfeitamente sincronizados
@@ -390,16 +390,26 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
           }
         });
 
-        const reconciledAudits = await reconcileCachedAuditorias(cachedAudits);
+        const reconciledAudits = await reconcileCachedAuditorias(cachedAudits, { preserveNewerLocalTimestamp: true });
         auditoriasCount = reconciledAudits.length;
       } else {
-        const local = await seedDefaultAuditorias();
-        auditoriasCount = local.length;
+        const existingLocal = await db.cached_auditorias.toArray();
+        if (existingLocal.length === 0 && typeof navigator !== 'undefined' && !navigator.onLine) {
+          const local = await seedDefaultAuditorias();
+          auditoriasCount = local.length;
+        } else {
+          auditoriasCount = existingLocal.length;
+        }
       }
     } catch (e) {
-      console.warn('[Precache] Falha ao baixar auditorias online, usando seed local:', e);
-      const local = await seedDefaultAuditorias();
-      auditoriasCount = local.length;
+      console.warn('[Precache] Falha ao baixar auditorias online:', e);
+      const existingLocal = await db.cached_auditorias.toArray();
+      if (existingLocal.length === 0 && typeof navigator !== 'undefined' && !navigator.onLine) {
+        const local = await seedDefaultAuditorias();
+        auditoriasCount = local.length;
+      } else {
+        auditoriasCount = existingLocal.length;
+      }
     }
 
     // 4. Respostas já gravadas

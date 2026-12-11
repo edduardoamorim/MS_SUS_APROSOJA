@@ -59,13 +59,15 @@ const smoothSineEasing = (t: number) => 0.5 - Math.cos(t * Math.PI) / 2;
 
 export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, embargoes, municipalities, selectedFarmId, onMapClick, onSelectFarm, interactive = true, activeTab, isVisible }: MapViewProps) {
   const mapRef = useRef<MapRef>(null);
+  const boundsSignatureRef = useRef<string>('');
+  const hasFramedOnceRef = useRef<boolean>(false);
   const farms = farmsProp || farmsDataProp;
 
   // Recalcular o tamanho do canvas e transicionar a câmera suavemente para enquadrar os imóveis
-  const animateToBounds = (isTabChange = false) => {
+  const animateToBounds = (forceResize = false) => {
     if (!mapRef.current) return;
 
-    if (isTabChange) {
+    if (forceResize) {
       try {
         mapRef.current.resize();
       } catch (e) {
@@ -109,6 +111,20 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
       if (minLng === maxLng) { minLng -= 0.015; maxLng += 0.015; }
       if (minLat === maxLat) { minLat -= 0.015; maxLat += 0.015; }
 
+      const sortedIds = targetFeatures
+        .map(f => String(f.properties?.id ?? ''))
+        .sort()
+        .join(',');
+      const signature = `${selectedFarmId || ''}|${sortedIds}|${minLng.toFixed(5)},${minLat.toFixed(5)},${maxLng.toFixed(5)},${maxLat.toFixed(5)}`;
+
+      if (signature === boundsSignatureRef.current) {
+        return;
+      }
+
+      boundsSignatureRef.current = signature;
+      const isFirstFrame = !hasFramedOnceRef.current;
+      hasFramedOnceRef.current = true;
+
       try {
         const isSingle = !!selectedFarmId;
         mapRef.current.fitBounds(
@@ -116,7 +132,7 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
           {
             padding: isSingle ? 90 : 70,
             maxZoom: isSingle ? 14 : 11,
-            duration: 2000,
+            duration: isFirstFrame ? 0 : 700,
             essential: true,
             easing: smoothSineEasing
           }
@@ -169,6 +185,7 @@ export default function MapView({ farms: farmsProp, farmsData: farmsDataProp, em
         mapStyle={cartoVoyagerStyle}
         interactive={interactive}
         onClick={handleClick}
+        onLoad={() => animateToBounds(true)}
         reuseMaps
         cursor={interactive ? 'crosshair' : 'grab'}
         style={{ width: '100%', height: '100%' }}

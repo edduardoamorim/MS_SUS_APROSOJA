@@ -1,6 +1,5 @@
 import { Navigate, Outlet } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { Loader2 } from 'lucide-react';
 
 interface ProtectedRouteProps {
   allowedRoles: string[];
@@ -11,10 +10,18 @@ export default function ProtectedRoute({ allowedRoles }: ProtectedRouteProps) {
 
   if (loading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-gray-50">
-        <div className="flex flex-col items-center gap-2 text-emerald-700">
-          <Loader2 className="w-8 h-8 animate-spin" />
-          <p className="font-medium">Carregando permissões...</p>
+      <div className="min-h-screen bg-slate-50" role="status" aria-busy="true" aria-label="Carregando">
+        <div className="h-16 bg-white border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between">
+          <div className="h-7 w-40 rounded-md bg-slate-200/70 animate-pulse" />
+          <div className="h-8 w-28 rounded-full bg-slate-200/70 animate-pulse" />
+        </div>
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+          <div className="h-6 w-48 rounded-md bg-slate-200/70 animate-pulse" />
+          <div className="bg-white rounded-xl border border-slate-200/80 p-6 space-y-4 shadow-sm">
+            <div className="h-5 w-1/3 rounded bg-slate-200/70 animate-pulse" />
+            <div className="h-4 w-2/3 rounded bg-slate-100 animate-pulse" />
+            <div className="h-32 w-full rounded-lg bg-slate-100 animate-pulse" />
+          </div>
         </div>
       </div>
     );

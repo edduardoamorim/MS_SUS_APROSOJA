@@ -342,7 +342,11 @@ export default function DocumentsExplorer({
             <FolderOpen className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-xl sm:text-2xl font-extrabold text-slate-900">{documentos.length}</div>
+            {loading && documentos.length === 0 ? (
+              <div className="h-7 w-12 rounded-lg bg-slate-200 animate-pulse mb-1" />
+            ) : (
+              <div className="text-xl sm:text-2xl font-extrabold text-slate-900">{documentos.length}</div>
+            )}
             <div className="text-[11px] text-slate-500 font-extrabold uppercase tracking-wider">Total de Arquivos</div>
           </div>
         </div>
@@ -352,9 +356,13 @@ export default function DocumentsExplorer({
             <ShieldCheck className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
-              {documentos.filter((d) => normalizeDocumentCategory(d.categoria) === 'Checklist RTRS').length}
-            </div>
+            {loading && documentos.length === 0 ? (
+              <div className="h-7 w-12 rounded-lg bg-slate-200 animate-pulse mb-1" />
+            ) : (
+              <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
+                {documentos.filter((d) => normalizeDocumentCategory(d.categoria) === 'Checklist RTRS').length}
+              </div>
+            )}
             <div className="text-[11px] text-slate-500 font-bold uppercase tracking-wider">Evidências RTRS</div>
           </div>
         </div>
@@ -364,9 +372,13 @@ export default function DocumentsExplorer({
             <CheckCircle2 className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
-              {documentos.filter((d) => normalizeDocumentCategory(d.categoria) === 'Regularização').length}
-            </div>
+            {loading && documentos.length === 0 ? (
+              <div className="h-7 w-12 rounded-lg bg-slate-200 animate-pulse mb-1" />
+            ) : (
+              <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
+                {documentos.filter((d) => normalizeDocumentCategory(d.categoria) === 'Regularização').length}
+              </div>
+            )}
             <div className="text-[11px] text-slate-500 font-bold uppercase tracking-wider">Regularizações</div>
           </div>
         </div>
@@ -376,9 +388,13 @@ export default function DocumentsExplorer({
             <FileText className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
-              {documentos.filter((d) => ['CAR', 'LAU', 'EPI', 'Contrato', 'Outros'].includes(normalizeDocumentCategory(d.categoria))).length}
-            </div>
+            {loading && documentos.length === 0 ? (
+              <div className="h-7 w-12 rounded-lg bg-slate-200 animate-pulse mb-1" />
+            ) : (
+              <div className="text-xl sm:text-2xl font-extrabold text-slate-900">
+                {documentos.filter((d) => ['CAR', 'LAU', 'EPI', 'Contrato', 'Outros'].includes(normalizeDocumentCategory(d.categoria))).length}
+              </div>
+            )}
             <div className="text-[11px] text-slate-500 font-bold uppercase tracking-wider">Docs Gerais</div>
           </div>
         </div>
@@ -458,9 +474,81 @@ export default function DocumentsExplorer({
 
       {/* Área Principal */}
       {loading && documentos.length === 0 ? (
-        <div className="bg-white rounded-3xl border border-slate-200/80 py-16 text-center text-slate-500 flex flex-col items-center gap-2">
-          <Loader2 className="w-7 h-7 animate-spin text-[#1B7547]" />
-          <span className="text-xs font-extrabold">Carregando histórico de arquivos...</span>
+        <div className="bg-white rounded-3xl border border-slate-200/80 shadow-xs overflow-hidden">
+          <div className={viewMode === 'cards' ? 'block' : viewMode === 'table' ? 'hidden' : 'block md:hidden'}>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 p-3.5 sm:p-4">
+              {Array.from({ length: 4 }).map((_, idx) => (
+                <div
+                  key={`sk-card-${idx}`}
+                  className="rounded-2xl p-4 border border-slate-200 bg-white flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="h-5 w-24 rounded-full bg-slate-200 animate-pulse" />
+                      <div className="h-5 w-16 rounded-full bg-slate-200 animate-pulse" />
+                    </div>
+                    <div className="h-4 w-4/5 rounded-lg bg-slate-200 animate-pulse" />
+                    <div className="h-3.5 w-1/2 rounded-lg bg-slate-100 animate-pulse" />
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                      <div className="h-3 w-20 rounded bg-slate-100 animate-pulse" />
+                      <div className="h-3 w-24 rounded bg-slate-100 animate-pulse" />
+                    </div>
+                  </div>
+                  <div className="h-10 w-full rounded-xl bg-slate-100 animate-pulse" />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className={viewMode === 'table' ? 'block' : viewMode === 'cards' ? 'hidden' : 'hidden md:block'}>
+            <div className="overflow-x-auto p-2">
+              <table className="w-full text-left text-xs font-medium">
+                <thead className="bg-slate-50 border-b border-slate-100 text-slate-500 font-extrabold text-[10px] uppercase tracking-wider">
+                  <tr>
+                    <th className="px-5 py-3.5 min-w-[260px] max-w-[440px]">Documento / Critério</th>
+                    <th className="px-5 py-3.5">Propriedade</th>
+                    <th className="px-5 py-3.5 whitespace-nowrap">Categoria</th>
+                    <th className="px-5 py-3.5">Origem</th>
+                    <th className="px-5 py-3.5 whitespace-nowrap">Data Envio</th>
+                    <th className="px-5 py-3.5 text-center whitespace-nowrap">Arquivo</th>
+                    {onDeleteDocument && <th className="px-5 py-3.5 text-right whitespace-nowrap">Ação</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {Array.from({ length: 5 }).map((_, idx) => (
+                    <tr key={`sk-row-${idx}`}>
+                      <td className="px-5 py-3.5 min-w-[260px] max-w-[440px]">
+                        <div className="space-y-1.5">
+                          <div className="h-4 w-3/4 rounded-lg bg-slate-200 animate-pulse" />
+                          <div className="h-4 w-24 rounded-full bg-slate-100 animate-pulse" />
+                        </div>
+                      </td>
+                      <td className="px-5 py-3.5">
+                        <div className="h-4 w-28 rounded-lg bg-slate-200 animate-pulse" />
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap">
+                        <div className="h-5 w-20 rounded-full bg-slate-200 animate-pulse" />
+                      </td>
+                      <td className="px-5 py-3.5">
+                        <div className="h-4 w-24 rounded-lg bg-slate-100 animate-pulse" />
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap">
+                        <div className="h-4 w-28 rounded-lg bg-slate-100 animate-pulse" />
+                      </td>
+                      <td className="px-5 py-3.5 text-center whitespace-nowrap">
+                        <div className="h-8 w-24 mx-auto rounded-xl bg-slate-200 animate-pulse" />
+                      </td>
+                      {onDeleteDocument && (
+                        <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                          <div className="h-7 w-16 ml-auto rounded-lg bg-slate-100 animate-pulse" />
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       ) : docsFiltrados.length === 0 ? (
         <div className="bg-white rounded-3xl border border-slate-200/80 py-14 text-center text-slate-400 font-medium">
@@ -762,13 +850,13 @@ export default function DocumentsExplorer({
                 <table className="w-full text-left text-xs font-medium">
                   <thead className="bg-slate-50 border-b border-slate-100 text-slate-500 font-extrabold text-[10px] uppercase tracking-wider">
                     <tr>
-                      <th className="px-5 py-3.5">Documento / Critério</th>
+                      <th className="px-5 py-3.5 min-w-[260px] max-w-[440px]">Documento / Critério</th>
                       <th className="px-5 py-3.5">Propriedade</th>
-                      <th className="px-5 py-3.5">Categoria</th>
+                      <th className="px-5 py-3.5 whitespace-nowrap">Categoria</th>
                       <th className="px-5 py-3.5">Origem</th>
-                      <th className="px-5 py-3.5">Data Envio</th>
-                      <th className="px-5 py-3.5 text-center">Arquivo</th>
-                      {onDeleteDocument && <th className="px-5 py-3.5 text-right">Ação</th>}
+                      <th className="px-5 py-3.5 whitespace-nowrap">Data Envio</th>
+                      <th className="px-5 py-3.5 text-center whitespace-nowrap">Arquivo</th>
+                      {onDeleteDocument && <th className="px-5 py-3.5 text-right whitespace-nowrap">Ação</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -777,7 +865,7 @@ export default function DocumentsExplorer({
                       const dateInfo = formatUltimaAlteracao(doc.data);
                       return (
                         <tr key={doc.id} className="hover:bg-slate-50/80 transition-colors">
-                          <td className="px-5 py-3.5 text-slate-900 font-extrabold">
+                          <td className="px-5 py-3.5 text-slate-900 font-extrabold min-w-[260px] max-w-[440px]">
                             <div className="flex flex-col gap-1">
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span>{doc.nome}</span>
@@ -791,7 +879,7 @@ export default function DocumentsExplorer({
                             </div>
                           </td>
                           <td className="px-5 py-3.5 text-slate-700 font-bold">{doc.fazendaNome}</td>
-                          <td className="px-5 py-3.5">
+                          <td className="px-5 py-3.5 whitespace-nowrap">
                             <span
                               className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase border ${getCategoryBadgeClass(doc.categoria)}`}
                             >
@@ -802,13 +890,13 @@ export default function DocumentsExplorer({
                           <td className="px-5 py-3.5 text-slate-700 font-bold whitespace-nowrap">
                             {dateInfo.fullDate} às {dateInfo.timeStr}
                           </td>
-                          <td className="px-5 py-3.5 text-center">
+                          <td className="px-5 py-3.5 text-center whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => handleOpenPreview(doc)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#1B7547]/10 hover:bg-[#1B7547]/20 text-[#1B7547] rounded-xl text-xs font-extrabold transition-all cursor-pointer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#1B7547]/10 hover:bg-[#1B7547]/20 text-[#1B7547] rounded-xl text-xs font-extrabold transition-all cursor-pointer whitespace-nowrap shrink-0"
                             >
-                              {isPdf ? <FileText className="w-3.5 h-3.5" /> : <ImageIcon className="w-3.5 h-3.5" />}
+                              {isPdf ? <FileText className="w-3.5 h-3.5 shrink-0" /> : <ImageIcon className="w-3.5 h-3.5 shrink-0" />}
                               <span>
                                 {(doc.arquivos_urls?.length || 0) > 1
                                   ? `Ver ${doc.arquivos_urls!.length} Anexos`
@@ -819,7 +907,7 @@ export default function DocumentsExplorer({
                             </button>
                           </td>
                           {onDeleteDocument && (
-                            <td className="px-5 py-3.5 text-right">
+                            <td className="px-5 py-3.5 text-right whitespace-nowrap">
                               {doc.podeDeletar ? (
                                 <button
                                   type="button"
