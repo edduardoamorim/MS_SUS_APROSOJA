@@ -8,8 +8,9 @@ import {
   bulkSavePerguntas,
   getAllCachedPerguntas,
   bulkSaveAuditorias,
+  reconcileCachedAuditorias,
   bulkSaveRespostas,
-  bulkSavePendencias,
+  reconcileCachedPendencias,
   saveAppMetadata,
   getAppMetadata,
   cacheReadData,
@@ -205,7 +206,8 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
           ultima_alteracao_at: a.updated_at || a.created_at
         };
       });
-      await bulkSaveAuditorias(mapped);
+      const reconciled = await reconcileCachedAuditorias(mapped);
+      const validAuditIds = new Set(reconciled.map(a => a.id));
 
       // Hidratação proativa de respostas mais recentes em background para manter tablet e PC perfeitamente sincronizados
       try {
@@ -218,6 +220,7 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
         if (latestResps && latestResps.length > 0) {
           const toUpdate: CachedResposta[] = [];
           for (const lr of latestResps) {
+            if (!validAuditIds.has(lr.auditoria_id)) continue;
             const canonId = normalizePerguntaId(lr.pergunta_id);
             const key = `${lr.auditoria_id}_${canonId}`;
             // Preserva qualquer alteração que o técnico tenha feito localmente e ainda esteja na outbox/journal deste aparelho
@@ -246,7 +249,7 @@ export async function hydrateAuditoriasCache(): Promise<CachedAuditoria[]> {
         console.warn('[Precache] Aviso ao hidratar respostas em segundo plano:', respErr);
       }
 
-      return mapped;
+      return reconciled;
     }
   } catch (err) {
     console.warn('[Precache] Falha não-fatal na hidratação em segundo plano:', err);
@@ -387,8 +390,8 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
           }
         });
 
-        auditoriasCount = cachedAudits.length;
-        await bulkSaveAuditorias(cachedAudits);
+        const reconciledAudits = await reconcileCachedAuditorias(cachedAudits);
+        auditoriasCount = reconciledAudits.length;
       } else {
         const local = await seedDefaultAuditorias();
         auditoriasCount = local.length;
@@ -511,7 +514,7 @@ export async function prepareFieldModeData(user?: any): Promise<PrecacheResult> 
           created_at: p.created_at,
           updated_at: p.updated_at
         }));
-        await bulkSavePendencias(mappedPends);
+        await reconcileCachedPendencias(mappedPends);
       }
     } catch (e) {
       console.warn('[Precache] Falha ao baixar pendências:', e);

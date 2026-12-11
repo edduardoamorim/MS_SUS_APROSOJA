@@ -1168,9 +1168,206 @@ export async function getAllCachedPerguntas(): Promise<CachedPergunta[]> {
   return await db.cached_perguntas.orderBy('ordem').toArray();
 }
 
+const isSyntheticAuditId = (id?: string | null): boolean =>
+  !!id && (id.startsWith('mock-') || id.startsWith('v-audit-') || id.startsWith('prop-audit-'));
+
+const getAuditoriaTimestampMs = (item?: Partial<CachedAuditoria> | null): number => {
+  if (!item) return 0;
+  const raw = item.ultima_alteracao_at || item.updated_at || item.created_at || item.data_agendamento || 0;
+  const ms = new Date(raw).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+};
+
+/**
+ * Deduplica auditorias por `id` e colapsa entradas duplicadas para a mesma `propriedade_id`,
+ * sempre priorizando IDs reais sobre sintéticos (`mock-*`, `v-audit-*`, `prop-audit-*`)
+ * e preservando o registro com alteração mais recente.
+ */
+export function deduplicateCachedAuditorias(list: CachedAuditoria[]): CachedAuditoria[] {
+  if (!list || list.length === 0) return [];
+
+  const byId = new Map<string, CachedAuditoria>();
+  for (const item of list) {
+    if (!item?.id) continue;
+    const prev = byId.get(item.id);
+    if (!prev || getAuditoriaTimestampMs(item) >= getAuditoriaTimestampMs(prev)) {
+      byId.set(item.id, item);
+    }
+  }
+
+  const byProp = new Map<string, CachedAuditoria>();
+  const withoutProp: CachedAuditoria[] = [];
+
+  for (const item of byId.values()) {
+    const propId = item.propriedade_id || item.propriedades?.id;
+    if (!propId) {
+      withoutProp.push(item);
+      continue;
+    }
+
+    const existing = byProp.get(propId);
+    if (!existing) {
+      byProp.set(propId, item);
+      continue;
+    }
+
+    const existingSynthetic = isSyntheticAuditId(existing.id);
+    const incomingSynthetic = isSyntheticAuditId(item.id);
+
+    if (existingSynthetic && !incomingSynthetic) {
+      byProp.set(propId, item);
+    } else if (!existingSynthetic && incomingSynthetic) {
+      // mantém o registro real
+    } else {
+      const existingTs = getAuditoriaTimestampMs(existing);
+      const incomingTs = getAuditoriaTimestampMs(item);
+      if (incomingTs > existingTs || (incomingTs === existingTs && compareAuditoriasDeterministically(item, existing) < 0)) {
+        byProp.set(propId, item);
+      }
+    }
+  }
+
+  return [...byProp.values(), ...withoutProp].sort(compareAuditoriasDeterministically);
+}
+
 export async function bulkSaveAuditorias(auditorias: CachedAuditoria[]) {
   if (!auditorias || auditorias.length === 0) return;
   await db.cached_auditorias.bulkPut(auditorias);
+}
+
+/**
+ * Reconcilia `db.cached_auditorias` com a lista autoritativa vinda da nuvem dentro de uma
+ * transação atômica, removendo registros excluídos/obsoletos no servidor mas preservando
+ * 100% de qualquer fazenda/auditoria/resposta/arquivo ainda pendente de sincronização.
+ */
+export async function reconcileCachedAuditorias(
+  remoteAuditorias: CachedAuditoria[],
+  options?: { pruneOrphanRespostas?: boolean }
+): Promise<CachedAuditoria[]> {
+  if (!remoteAuditorias || remoteAuditorias.length === 0) {
+    return deduplicateCachedAuditorias(await db.cached_auditorias.toArray());
+  }
+
+  return await db.transaction(
+    'rw',
+    [
+      db.cached_auditorias,
+      db.cached_respostas,
+      db.cached_pendencias,
+      db.outbox_mutations,
+      db.sync_journal,
+      db.outbox_files
+    ],
+    async () => {
+      const [outboxMutations, journalItems, outboxFiles, existingCached] = await Promise.all([
+        db.outbox_mutations.toArray(),
+        db.sync_journal.toArray(),
+        db.outbox_files.toArray(),
+        db.cached_auditorias.toArray()
+      ]);
+
+      const protectedAuditIds = new Set<string>();
+      const protectedMetaAuditIds = new Set<string>();
+      const protectedPropIds = new Set<string>();
+
+      for (const j of journalItems) {
+        if (j.auditoria_id) {
+          protectedAuditIds.add(j.auditoria_id);
+        }
+      }
+
+      for (const m of outboxMutations) {
+        if (m.status === 'synced') continue;
+        if (m.table === 'auditorias') {
+          if (m.payload?.id) {
+            protectedAuditIds.add(m.payload.id);
+            protectedMetaAuditIds.add(m.payload.id);
+          }
+          if (m.match_key?.id) {
+            protectedAuditIds.add(m.match_key.id);
+            protectedMetaAuditIds.add(m.match_key.id);
+          }
+          if (m.payload?.propriedade_id) {
+            protectedPropIds.add(m.payload.propriedade_id);
+          }
+        } else if (m.table === 'respostas_auditoria') {
+          if (m.payload?.auditoria_id) protectedAuditIds.add(m.payload.auditoria_id);
+          if (m.match_key?.auditoria_id) protectedAuditIds.add(m.match_key.auditoria_id);
+        } else if (m.table === 'propriedades') {
+          if (m.payload?.id) protectedPropIds.add(m.payload.id);
+          if (m.match_key?.id) protectedPropIds.add(m.match_key.id);
+        } else if (m.table === 'pendencias') {
+          if (m.payload?.auditoria_id) protectedAuditIds.add(m.payload.auditoria_id);
+          if (m.payload?.propriedade_id) protectedPropIds.add(m.payload.propriedade_id);
+        }
+      }
+
+      for (const f of outboxFiles) {
+        if (f.status === 'synced' || !f.storage_path) continue;
+        for (const cachedRow of existingCached) {
+          if (cachedRow.id && f.storage_path.includes(cachedRow.id)) {
+            protectedAuditIds.add(cachedRow.id);
+          }
+        }
+      }
+
+      const dedupedRemote = deduplicateCachedAuditorias(remoteAuditorias);
+      const existingMap = new Map(existingCached.map(a => [a.id, a]));
+
+      const toPut: CachedAuditoria[] = dedupedRemote.map(remote => {
+        const existingLocal = existingMap.get(remote.id);
+        const propId = remote.propriedade_id || remote.propriedades?.id;
+        if (existingLocal && (protectedMetaAuditIds.has(remote.id) || (propId && protectedPropIds.has(propId)))) {
+          return existingLocal;
+        }
+        if (existingLocal && protectedAuditIds.has(remote.id)) {
+          const localTs = getAuditoriaTimestampMs(existingLocal);
+          const remoteTs = getAuditoriaTimestampMs(remote);
+          return {
+            ...remote,
+            ultima_alteracao_at: localTs > remoteTs ? existingLocal.ultima_alteracao_at : remote.ultima_alteracao_at
+          };
+        }
+        return remote;
+      });
+
+      const remoteIdSet = new Set(toPut.map(a => a.id));
+      const remotePropIdSet = new Set(
+        toPut.map(a => a.propriedade_id || a.propriedades?.id).filter((id): id is string => Boolean(id))
+      );
+
+      const staleAuditIdsToDelete: string[] = [];
+      const stalePropIds = new Set<string>();
+
+      for (const localRow of existingCached) {
+        if (remoteIdSet.has(localRow.id)) continue;
+        if (protectedAuditIds.has(localRow.id)) continue;
+        const localPropId = localRow.propriedade_id || localRow.propriedades?.id;
+        if (localPropId && protectedPropIds.has(localPropId)) continue;
+
+        staleAuditIdsToDelete.push(localRow.id);
+        if (localPropId && !remotePropIdSet.has(localPropId)) {
+          stalePropIds.add(localPropId);
+        }
+      }
+
+      await db.cached_auditorias.bulkPut(toPut);
+
+      if (staleAuditIdsToDelete.length > 0) {
+        await db.cached_auditorias.bulkDelete(staleAuditIdsToDelete);
+        if (options?.pruneOrphanRespostas !== false) {
+          for (const staleAuditId of staleAuditIdsToDelete) {
+            await db.cached_respostas.where('auditoria_id').equals(staleAuditId).delete();
+          }
+        }
+        for (const stalePropId of stalePropIds) {
+          await db.cached_pendencias.where('propriedade_id').equals(stalePropId).delete();
+        }
+      }
+
+      return deduplicateCachedAuditorias(await db.cached_auditorias.toArray());
+    }
+  );
 }
 
 export async function getCachedAuditorias(tecnicoId?: string): Promise<CachedAuditoria[]> {
@@ -1201,6 +1398,50 @@ export async function getCachedRespostasByAuditoria(auditoriaId: string): Promis
 export async function bulkSavePendencias(pendencias: CachedPendencia[]) {
   if (!pendencias || pendencias.length === 0) return;
   await db.cached_pendencias.bulkPut(pendencias);
+}
+
+/**
+ * Reconcilia `db.cached_pendencias` com os dados remotos, removendo pendências
+ * deletadas no servidor e preservando itens com mutações pendentes na outbox.
+ */
+export async function reconcileCachedPendencias(remotePendencias: CachedPendencia[]): Promise<void> {
+  if (!remotePendencias) return;
+
+  await db.transaction('rw', [db.cached_pendencias, db.outbox_mutations], async () => {
+    const [outboxMutations, existing] = await Promise.all([
+      db.outbox_mutations.toArray(),
+      db.cached_pendencias.toArray()
+    ]);
+
+    const protectedIds = new Set<string>();
+    for (const m of outboxMutations) {
+      if (m.status === 'synced') continue;
+      if (m.table === 'pendencias') {
+        if (m.payload?.id) protectedIds.add(m.payload.id);
+        if (m.match_key?.id) protectedIds.add(m.match_key.id);
+      }
+    }
+
+    const existingMap = new Map(existing.map(p => [p.id, p]));
+    const toPut = remotePendencias.map(remote => {
+      if (protectedIds.has(remote.id)) {
+        return existingMap.get(remote.id) || remote;
+      }
+      return remote;
+    });
+
+    const remoteIds = new Set(toPut.map(p => p.id));
+    const toDelete = existing
+      .filter(p => !remoteIds.has(p.id) && !protectedIds.has(p.id))
+      .map(p => p.id);
+
+    if (toPut.length > 0) {
+      await db.cached_pendencias.bulkPut(toPut);
+    }
+    if (toDelete.length > 0) {
+      await db.cached_pendencias.bulkDelete(toDelete);
+    }
+  });
 }
 
 export async function getCachedPendenciasByPropriedade(propriedadeId: string): Promise<CachedPendencia[]> {
@@ -1305,8 +1546,11 @@ export function useLiveDexieQuery<T>(querier: () => Promise<T> | T, deps: any[] 
  * Hook reativo que entrega as auditorias EXCLUSIVAMENTE a partir do banco local Dexie.
  * Mantém a ordenação determinística constante, impedindo qualquer disputa concorrente de estado.
  */
+let cachedDefaultSeed: CachedAuditoria[] | null = null;
+
 export function getDefaultAuditoriasSeed(): CachedAuditoria[] {
-  return (defaultAuditoriasJson as any[]).map(a => {
+  if (cachedDefaultSeed) return cachedDefaultSeed;
+  cachedDefaultSeed = (defaultAuditoriasJson as any[]).map(a => {
     const propFound = Array.isArray(a.propriedades) ? a.propriedades[0] : a.propriedades;
     const propId = a.propriedade_id || propFound?.id;
     return {
@@ -1322,6 +1566,7 @@ export function getDefaultAuditoriasSeed(): CachedAuditoria[] {
       updated_at: a.updated_at || new Date().toISOString()
     };
   });
+  return cachedDefaultSeed;
 }
 
 export function useLiveAuditorias(filterFn?: (a: CachedAuditoria) => boolean): CachedAuditoria[] {
@@ -1329,7 +1574,7 @@ export function useLiveAuditorias(filterFn?: (a: CachedAuditoria) => boolean): C
   return useLiveDexieQuery(async () => {
     const list = await db.cached_auditorias.toArray();
     const effectiveList = list && list.length > 0 ? list : defaultList;
-    const sorted = [...effectiveList].sort(compareAuditoriasDeterministically);
+    const sorted = deduplicateCachedAuditorias(effectiveList);
     if (filterFn) {
       return sorted.filter(filterFn);
     }

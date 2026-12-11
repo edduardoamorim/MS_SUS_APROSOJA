@@ -24,7 +24,7 @@ import AuditDetailModal from '../../components/auditoria/AuditDetailModal';
 import ModalErrorBoundary from '../../components/ui/ModalErrorBoundary';
 import { resolveMunicipioFromCarOrName } from '../../lib/geoUtils';
 import { resolveFarmEtapa, persistFarmEtapa, normalizeEtapa } from '../../lib/etapaUtils';
-import { db, enqueueMutation, getCachedReadData, cacheReadData, generateUUID, getCachedAuditorias, bulkSaveAuditorias, useLiveAuditorias, updateCachedAuditoria, compareAuditoriasDeterministically, resetAuthFailedQueueItems, getPendingEvidenceKeys, getCachedPendenciasByPropriedade, bulkSavePendencias } from '../../lib/offlineDb';
+import { db, enqueueMutation, getCachedReadData, cacheReadData, generateUUID, getCachedAuditorias, bulkSaveAuditorias, reconcileCachedAuditorias, deduplicateCachedAuditorias, useLiveAuditorias, updateCachedAuditoria, compareAuditoriasDeterministically, resetAuthFailedQueueItems, getPendingEvidenceKeys, getCachedPendenciasByPropriedade, bulkSavePendencias } from '../../lib/offlineDb';
 import { prepareFieldModeData, getLastFieldPrepInfo, seedDefaultAuditorias, hydrateAuditoriasCache } from '../../services/precacheService';
 import { fetchUnifiedDocuments } from '../../services/documentsService';
 import { syncEngine } from '../../services/syncEngine';
@@ -354,10 +354,26 @@ export default function DashboardTecnico() {
 
           realProps = Array.from(propMap.values());
 
-          // Hidrata o cache do Dexie e o estado em background
+          // Hidrata o cache do Dexie e o estado em background com reconciliação segura
           if (remoteAuds.length > 0) {
-            bulkSaveAuditorias(remoteAuds).catch(() => {});
-            setAuditorias(remoteAuds);
+            const mappedRemoteAuds = remoteAuds.map((a: any) => {
+              const p = Array.isArray(a.propriedades) ? a.propriedades[0] : a.propriedades;
+              const pId = a.propriedade_id || p?.id;
+              return {
+                id: a.id,
+                propriedade_id: pId,
+                tecnico_responsavel_id: a.tecnico_responsavel_id,
+                data_agendamento: a.data_agendamento,
+                status: a.status,
+                etapa: resolveFarmEtapa(pId, p?.etapa, a.etapa),
+                propriedades: p || { nome_fazenda: 'Fazenda', nome_produtor: 'Produtor' },
+                created_at: a.created_at,
+                updated_at: a.updated_at,
+                ultima_alteracao_at: a.updated_at || a.created_at
+              };
+            });
+            reconcileCachedAuditorias(mappedRemoteAuds as any).catch(() => {});
+            setAuditorias(mappedRemoteAuds);
             if (realProps.length > 0) {
               setProperties(realProps);
             }
@@ -494,19 +510,22 @@ export default function DashboardTecnico() {
         }
         if (!isMounted) return;
         if (local && local.length > 0) {
-          const sorted = [...local].sort(compareAuditoriasDeterministically);
+          const sorted = deduplicateCachedAuditorias(local);
           setAuditorias(sorted);
           setLoading(false);
-          const localProps = sorted.map(c => {
+          const propMapLocal = new Map<string, any>();
+          sorted.forEach(c => {
             const prop = Array.isArray(c.propriedades) ? c.propriedades[0] : c.propriedades;
-            return {
-              id: c.propriedade_id || prop?.id || c.id,
+            const pId = c.propriedade_id || prop?.id || c.id;
+            if (!pId || propMapLocal.has(pId)) return;
+            propMapLocal.set(pId, {
+              id: pId,
               nome_fazenda: prop?.nome_fazenda || 'Fazenda',
               nome_produtor: prop?.nome_produtor || 'Produtor',
               codigo_car: prop?.codigo_car || ''
-            };
+            });
           });
-          setProperties(localProps);
+          setProperties(Array.from(propMapLocal.values()));
         }
       } catch (e) {
         if (isMounted) setLoading(false);
@@ -839,6 +858,7 @@ export default function DashboardTecnico() {
           .order('updated_at', { ascending: false, nullsFirst: false });
         if (!pErr && pData && pData.length > 0) {
           propsList = pData;
+          cacheReadData('tecnico_propriedades', pData).catch(() => {});
         }
       } catch (e) {}
 
@@ -861,6 +881,7 @@ export default function DashboardTecnico() {
           cached = await seedDefaultAuditorias();
         }
         if (cached && cached.length > 0) {
+          cached = deduplicateCachedAuditorias(cached);
           auds = cached;
           setAllAuditorias(cached);
           propsList = cached.map(c => {
@@ -1755,7 +1776,7 @@ export default function DashboardTecnico() {
         local = await seedDefaultAuditorias();
       }
       if (local && local.length > 0) {
-        const sorted = [...local].sort(compareAuditoriasDeterministically);
+        const sorted = deduplicateCachedAuditorias(local);
         setAuditorias(sorted);
         setLoading(false);
       }
@@ -1933,11 +1954,25 @@ export default function DashboardTecnico() {
         });
 
         // PROTEÇÃO CONTRA SOBRESCRITA POR ARRAY VAZIO:
-        // Só atualiza Dexie e state se encontramos pelo menos 1 registro válido
-        if (filteredForTech && filteredForTech.length > 0) {
-          filteredForTech.sort(compareAuditoriasDeterministically);
-          await bulkSaveAuditorias(filteredForTech);
-          setAuditorias(filteredForTech);
+        // Reconcilia o cache local removendo fazendas/auditorias excluídas na nuvem,
+        // mas preservando qualquer registro pendente de sincronização na outbox/journal.
+        if (allList && allList.length > 0) {
+          cacheReadData('tecnico_propriedades', propsData).catch(() => {});
+          setProperties(propsData);
+          const reconciled = await reconcileCachedAuditorias(allList);
+          const filteredReconciled = reconciled.filter((a: any) => {
+            const tecId = a.tecnico_responsavel_id;
+            if (!tecId) return true;
+            if (user?.id && tecId === user.id) return true;
+            if (tecId === 'tec-patricia-01' && userEmail.includes('analistacampo1')) return true;
+            if (tecId === 'tec-alexandre-02' && userEmail.includes('analistacampo2')) return true;
+            if (tecId === 'tec-vistoriador-03' && userEmail.includes('tecnico@ms')) return true;
+            if (userEmail.includes('analistacampo1') && tecId === 'b02f1f87-b998-4f4f-a66b-e169b28c0df5') return true;
+            if (userEmail.includes('analistacampo2') && tecId === 'cf4ebd0f-f933-4853-8adc-3a65da55ec6d') return true;
+            if (userEmail.includes('tecnico@ms') && tecId === 'bb03c918-ed79-479c-87bf-c8f65a95ac2c') return true;
+            return true;
+          });
+          setAuditorias(filteredReconciled);
         } else {
           console.warn('[REVALIDATION] Nenhum registro retornado para o técnico. Mantendo cache local intacto.');
         }
